@@ -41,6 +41,7 @@ from live_poe2_build import (  # noqa: E402
 from live_poe2_campaign import (  # noqa: E402
     CampaignMacroBrain,
     DEFAULT_STATE_PATH,
+    build_macro_from_args,
     find_step_by_act,
     find_step_by_id,
     load_campaign_steps,
@@ -129,26 +130,6 @@ def build_controller_from_args(args: argparse.Namespace, build: dict[str, Any] |
         keybinds=kb,
     )
     return DesktopController(cfg)
-
-
-def build_macro_from_args(args: argparse.Namespace) -> CampaignMacroBrain | None:
-    """Construct the two-layer `CampaignMacroBrain` when `--campaign` (or `--act`/`--campaign-step`) is set."""
-    if not (
-        getattr(args, "campaign", False)
-        or getattr(args, "act", None) is not None
-        or getattr(args, "campaign_step", None) is not None
-    ):
-        return None
-    st_path = getattr(args, "campaign_state", None)
-    if st_path is None and getattr(args, "video", None) is None:
-        st_path = DEFAULT_STATE_PATH
-    return CampaignMacroBrain(
-        enabled=True,
-        act=getattr(args, "act", None),
-        step_id=getattr(args, "campaign_step", None),
-        state_path=st_path,
-        enable_ocr=bool(getattr(args, "campaign_ocr", False)),
-    )
 
 
 def format_build_note(build: dict[str, Any] | None, level: int = 45) -> str:
@@ -268,16 +249,26 @@ class FastControlLoop:
             return on
 
     def advance_macro_step(self) -> None:
+        snap: tuple[str, list[str]] | None = None
         with self._lock:
             if self._macro is not None:
-                self._macro.advance_step()
+                self._macro.advance_step(persist=False)
+                snap = self._macro.snapshot_progress()
+                self._reset_gen += 1
                 self._controller.release_all()
+        if snap is not None and self._macro is not None:
+            self._macro.persist_progress(*snap)
 
     def prev_macro_step(self) -> None:
+        snap: tuple[str, list[str]] | None = None
         with self._lock:
             if self._macro is not None:
-                self._macro.prev_step()
+                self._macro.prev_step(persist=False)
+                snap = self._macro.snapshot_progress()
+                self._reset_gen += 1
                 self._controller.release_all()
+        if snap is not None and self._macro is not None:
+            self._macro.persist_progress(*snap)
 
     def consume_rewound_gen(self, last_seen: int) -> int:
         with self._lock:
@@ -414,16 +405,20 @@ class FastControlLoop:
                     if rx:
                         infer_kw["reflex_only"] = True
                     tel, imag = self._client.infer(fr, **infer_kw)
+                    pending_scan = None
                     if self._macro is not None and isinstance(tel, dict):
                         det_boxes = tel.get("cur_boxes") if isinstance(tel.get("cur_boxes"), list) else None
-                        self._macro.scan_if_due(fr_rgb, det_boxes=det_boxes)
+                        pending_scan = self._macro.prepare_scan(fr_rgb, det_boxes=det_boxes)
                     dt = max(1e-4, time.perf_counter() - t0)
                     ema_dt = dt if ema_dt <= 0.0 else (0.80 * ema_dt + 0.20 * dt)
+                    progress_to_save: tuple[str, list[str]] | None = None
                     with self._lock:
                         stale = (job_gen != self._reset_gen) or self._reset_req or self._stop or self._paused
                         if not stale:
                             if self._macro is not None:
-                                tel = self._macro.decide(tel, obs_flow_speed=flow)
+                                tel, progress_to_save = self._macro.commit_scan_and_decide(
+                                    pending_scan, tel, obs_flow_speed=flow,
+                                )
                             self._frame = fr
                             self._tel = tel
                             self._imag = imag
@@ -432,6 +427,8 @@ class FastControlLoop:
                             self._hz = 1.0 / ema_dt
                             self._status_note = note
                             self._controller.apply(tel)
+                    if progress_to_save is not None and self._macro is not None:
+                        self._macro.persist_progress(*progress_to_save)
                 except Exception as exc:
                     self._controller.release_all()
                     with self._lock:
@@ -876,6 +873,8 @@ def validate_cli_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> 
             get_build(args.build)
         except ValueError as exc:
             ap.error(str(exc))
+    if getattr(args, "act", None) is not None and getattr(args, "campaign_step", None) is not None:
+        ap.error("pass either --act or --campaign-step, not both")
     if getattr(args, "act", None) is not None:
         try:
             find_step_by_act(load_campaign_steps(), args.act)
@@ -886,16 +885,24 @@ def validate_cli_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> 
             find_step_by_id(load_campaign_steps(), args.campaign_step)
         except ValueError as exc:
             ap.error(str(exc))
-    if getattr(args, "campaign_state", None) is not None and args.campaign_state.is_dir():
-        ap.error(f"--campaign-state must be a file path, not a directory: {args.campaign_state}")
+    c_state = getattr(args, "campaign_state", None)
+    if c_state is not None and c_state.is_dir():
+        ap.error(f"--campaign-state must be a file path, not a directory: {c_state}")
     if getattr(args, "score_item", None) is not None and not args.score_item.is_file():
         ap.error(f"--score-item file not found: {args.score_item}")
     if getattr(args, "list_builds", False) or getattr(args, "list_campaign", False) or getattr(args, "score_item", None) is not None:
         return args
+    has_campaign = (
+        getattr(args, "campaign", False)
+        or getattr(args, "act", None) is not None
+        or getattr(args, "campaign_step", None) is not None
+        or c_state is not None
+        or getattr(args, "campaign_ocr", False)
+    )
     if args.mode is None:
         if args.fast_actor_only:
             args.mode = "fast"
-        elif getattr(args, "no_gui", False) or getattr(args, "enable_control", False) or getattr(args, "campaign", False) or getattr(args, "act", None) is not None or getattr(args, "campaign_step", None) is not None:
+        elif getattr(args, "no_gui", False) or getattr(args, "enable_control", False) or has_campaign:
             args.mode = "hybrid"
         else:
             args.mode = "mpc"
@@ -915,6 +922,10 @@ def validate_cli_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> 
         ap.error(f"--headless-out cannot refer to the same file as --video: {args.headless_out}")
     if args.video is not None and args.record is not None and paths_refer_to_same_file(args.video, args.record):
         ap.error(f"--record cannot refer to the same file as --video: {args.record}")
+    if c_state is not None:
+        for flag_name, other in (("--video", args.video), ("--headless-out", args.headless_out), ("--record", args.record)):
+            if other is not None and paths_refer_to_same_file(c_state, other):
+                ap.error(f"--campaign-state cannot refer to the same file as {flag_name}: {c_state}")
     if args.region is not None:
         try:
             parse_region_arg(args.region)

@@ -479,14 +479,16 @@ on top of the 60+ Hz `FoloOmniModel` combat reflex loop (still strictly pure RGB
   Collects out-of-combat Unique/Rare/Currency loot plates (with a 2.2 s spatial timeout blacklist), escapes blocked
   corners via `+90° + Dodge Roll` → `-90°` → `180°` sweeps when optical flow stalls, clicks *Resurrect at Checkpoint*
   on death screens, and immediately pauses all automated inputs while inventory/passive/dialog panels are open.
-- **Acts 1–6 Campaign Route & Permanent Bonuses:** Tracks milestones across Acts 1–6 (saved atomically to
-  `~/.folo/poe2_campaign_state.json`), with optional `--campaign-ocr` (`pytesseract`) zone-header auto-advance and
-  `[M]` toggle / `[N]` next-step / `[G]` previous-step hotkeys. Spending passive skill points (`P`), cutting/slotting
-  gems, choosing permanent quest rewards in NPC dialogs, and grading/equipping items (`Ctrl+C` + `[C]`) remain manual
-  co-pilot steps (inputs pause automatically whenever a menu or dialog opens).
+- **Acts 1–4 Zone Route & Permanent Bonuses (+ Acts 5–6 Transition Placeholders):** Tracks detailed zone-by-zone
+  milestones and permanent character bonuses across Acts 1–4 plus high-level Acts 5–6 endgame transition placeholders
+  (saved atomically to `~/.folo/poe2_campaign_state.json`), with optional 2-tick debounced `--campaign-ocr`
+  (`pytesseract`, bounded timeout) zone-header auto-advance and `[M]` toggle / `[N]` next-step / `[G]` previous-step
+  hotkeys. Spending passive skill points (`P`), cutting/slotting gems, choosing permanent quest rewards in NPC dialogs,
+  and grading/equipping items (`Ctrl+C` + `[C]`) remain manual co-pilot steps (inputs pause on the very first frame a
+  menu or dialog opens).
 
 ```sh
-# Print the full Acts 1–6 campaign route & permanent character bonuses (+Passives, +Spirit, +Res, +Life, +Charm Slot)
+# Print the curated Acts 1-4 campaign route & permanent character bonuses (+ Acts 5-6 transition milestones)
 python omni-poe2/scripts/live_poe2_hud.py --list-campaign
 
 # Run full Two-Layer Campaign Macro + 60+ Hz Combat (DRY-RUN by default; add --enable-control + F8 to arm)
@@ -510,7 +512,8 @@ rate the item `0–100` (`S` UPGRADE → `D` VENDOR) with pDPS/eDPS, `+Skill Lev
   `--region <x,y,w,h>`, or `--video <path.mp4>` (loops by default with automatic temporal-memory reset on wrap; pass
   `--no-loop` to stop at EOF, or `--headless-out <out.mp4>` with optional `--out-fps <N>`).
 - **Cadence & control knobs:** `--mode <reflex|hybrid|fast|mpc>` (defaults to `hybrid` when `--enable-control`,
-  `--no-gui`, or `--campaign` / `--act` / `--campaign-step` is set, else `mpc`), `--reflex-stride <N>` (default `15`),
+  `--no-gui`, or any campaign flag `--campaign` / `--act` / `--campaign-step` / `--campaign-state` / `--campaign-ocr`
+  is set, else `mpc`), `--reflex-stride <N>` (default `15`),
   `--model-hz <Hz>` (defaults to `60.0` in `reflex`/`hybrid`, `4.0` in `mpc`; `0` = uncapped), `--enable-control`,
   `--move-style <wasd|click>`, `--no-gui`, `--no-cursor`, `--build <id>`, `--level <1..100>`, `--list-builds`,
   `--score-item <path>`, `--campaign`, `--act <1..6>`, `--campaign-step <id>`, `--campaign-state <path>`,

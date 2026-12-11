@@ -54,7 +54,6 @@ class UiFrameScan:
     resurrect_pos: tuple[float, float] = (0.50, 0.62)
     menu_open: bool = False
     dialog_open: bool = False
-    passive_point_ready: bool = False
     zone_ocr: str | None = None
     minimap: MinimapAnalysis = field(default_factory=MinimapAnalysis)
     targets: list[UiWorldTarget] = field(default_factory=list)
@@ -72,6 +71,27 @@ def _norm_vec(dx: float, dy: float) -> tuple[float, float]:
     return dx / n, dy / n
 
 
+def _ensure_rgb(frame_pil_or_rgb: Image.Image | np.ndarray) -> np.ndarray | None:
+    """Validate and convert PIL/ndarray input to a 3-channel uint8 RGB array (slicing alpha if RGBA)."""
+    if isinstance(frame_pil_or_rgb, Image.Image):
+        arr = np.asarray(frame_pil_or_rgb.convert("RGB"), dtype=np.uint8)
+    else:
+        arr = np.asarray(frame_pil_or_rgb)
+        if arr.ndim != 3 or arr.shape[2] < 3:
+            return None
+        if arr.dtype != np.uint8:
+            arr = np.asarray(arr, dtype=np.uint8)
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        return None
+    return arr[:, :, :3]
+
+
+def _downsample_rgb(raw_rgb: np.ndarray, target_w: int = 320, target_h: int = 180) -> np.ndarray:
+    sh = max(1, raw_rgb.shape[0] // target_h)
+    sw = max(1, raw_rgb.shape[1] // target_w)
+    return raw_rgb[::sh, ::sw]
+
+
 def detect_death_screen(rgb: np.ndarray) -> tuple[bool, tuple[float, float]]:
     """Detect PoE2's dark desaturated death overlay + crimson banner & Resurrect button.
 
@@ -79,10 +99,13 @@ def detect_death_screen(rgb: np.ndarray) -> tuple[bool, tuple[float, float]]:
     widespread low-saturation dim surroundings AND a bright crimson centered death banner
     band above the central Resurrect button region (`y in [0.32..0.46]`, `x in [0.32..0.68]`).
     """
-    h, w = rgb.shape[:2]
+    arr = _ensure_rgb(rgb)
+    if arr is None:
+        return False, (0.50, 0.62)
+    h, w = arr.shape[:2]
     if h < 90 or w < 160:
         return False, (0.50, 0.62)
-    f = rgb.astype(np.float32) / 255.0
+    f = arr.astype(np.float32) / 255.0
     r, g, b = f[:, :, 0], f[:, :, 1], f[:, :, 2]
 
     # Banner region: PoE2 renders bold red/crimson "YOU HAVE DIED" across center-upper third.
@@ -107,10 +130,13 @@ def detect_death_screen(rgb: np.ndarray) -> tuple[bool, tuple[float, float]]:
 
 def detect_menu_or_dialog(rgb: np.ndarray) -> tuple[bool, bool]:
     """Detect whether a full-side UI panel (Inventory/Passive Tree) or NPC dialog box is open."""
-    h, w = rgb.shape[:2]
+    arr = _ensure_rgb(rgb)
+    if arr is None:
+        return False, False
+    h, w = arr.shape[:2]
     if h < 90 or w < 160:
         return False, False
-    f = rgb.astype(np.float32) / 255.0
+    f = arr.astype(np.float32) / 255.0
     # Right-half solid dark inventory panel check (uniform low-variance slate panel across x in [0.58..0.96]).
     rp = f[int(h * 0.18):int(h * 0.78), int(w * 0.58):int(w * 0.96)]
     r_lum = rp.mean(axis=2)
@@ -144,13 +170,16 @@ def analyze_minimap(
     - 8-sector angular frontier direction favoring explored walkable corridors adjacent to dark fog-of-war
       while steering away from bright wall outlines and optional `avoid_dir` (recent backtrack/stuck heading).
     """
-    h, w = rgb.shape[:2]
+    arr = _ensure_rgb(rgb)
+    if arr is None:
+        return MinimapAnalysis()
+    h, w = arr.shape[:2]
     if h < 120 or w < 200:
         return MinimapAnalysis()
 
     y0, y1 = int(h * 0.04), int(h * 0.28)
     x0, x1 = int(w * 0.80), int(w * 0.99)
-    crop = rgb[y0:y1, x0:x1]
+    crop = arr[y0:y1, x0:x1]
     mh, mw = crop.shape[:2]
     if mh < 24 or mw < 24:
         return MinimapAnalysis()
@@ -254,12 +283,15 @@ def detect_world_interactables(
     colors: Unique orange / Currency cream / Rare yellow) with crisp viewport-center golden NPC
     exclamation `!` markers (above NPCs in town/zones) and cyan waypoint glows.
     """
-    h, w = rgb.shape[:2]
+    arr = _ensure_rgb(rgb)
+    if arr is None:
+        return []
+    h, w = arr.shape[:2]
     if h < 120 or w < 200:
         return []
     targets: list[UiWorldTarget] = []
 
-    # 1. Inspect `FoloOmniModel` class-4 loot boxes for rarity color boost (ignore bottom UI strip).
+    # 1. Inspect `FoloOmniModel` class-4 loot boxes for high-value rarity colors (Unique / Rare / Currency).
     if isinstance(det_boxes, (list, tuple)):
         for b in det_boxes:
             if not isinstance(b, dict):
@@ -275,11 +307,12 @@ def detect_world_interactables(
                 continue
             if cid != 4:
                 continue
+            raw_vals = (b.get("cx"), b.get("cy"), b.get("w"), b.get("h"), b.get("score", 0.0))
+            if any(isinstance(v, bool) or v is None for v in raw_vals):
+                continue
             try:
-                cx, cy = float(b["cx"]), float(b["cy"])
-                bw, bh = float(b["w"]), float(b["h"])
-                sc = float(b.get("score", 0.0))
-            except (KeyError, TypeError, ValueError):
+                cx, cy, bw, bh, sc = (float(v) for v in raw_vals)
+            except (TypeError, ValueError):
                 continue
             if not all(math.isfinite(v) for v in (cx, cy, bw, bh, sc)):
                 continue
@@ -287,25 +320,32 @@ def detect_world_interactables(
                 continue
             if sc < 0.48 or cy >= 0.80 or cy <= 0.08 or cx <= 0.08 or cx >= 0.86:
                 continue
-            # Sample RGB patch around loot nameplate to identify Unique (orange) / Rare (yellow) / Currency.
-            x0 = max(0, int((cx - 0.5 * bw) * w))
-            y0 = max(0, int((cy - 0.5 * bh) * h))
-            x1 = min(w, max(x0 + 2, int((cx + 0.5 * bw) * w)))
-            y1 = min(h, max(y0 + 2, int((cy + 0.5 * bh) * h)))
+            # Clamp normalized dimensions before scaling to pixels so extreme finite floats (e.g. 1e308) cannot overflow.
+            bw_c = min(1.0, bw)
+            bh_c = min(1.0, bh)
+            x0 = max(0, int((cx - 0.5 * bw_c) * w))
+            y0 = max(0, int((cy - 0.5 * bh_c) * h))
+            x1 = min(w, max(x0 + 2, int((cx + 0.5 * bw_c) * w)))
+            y1 = min(h, max(y0 + 2, int((cy + 0.5 * bh_c) * h)))
             if x1 <= x0 or y1 <= y0:
                 continue
-            patch = rgb[y0:y1, x0:x1].astype(np.float32) / 255.0
+            patch = arr[y0:y1, x0:x1].astype(np.float32) / 255.0
             pr, pg, pb = patch[:, :, 0], patch[:, :, 1], patch[:, :, 2]
             is_unique = float(((pr > 0.72) & (pg > 0.30) & (pg < 0.62) & (pb < 0.22)).mean()) >= 0.04
             is_rare = float(((pr > 0.78) & (pg > 0.72) & (pb < 0.35)).mean()) >= 0.05
-            bonus = 0.25 if is_unique else (0.12 if is_rare else 0.0)
-            tag = "Unique Loot" if is_unique else ("Rare Loot" if is_rare else "Loot")
+            is_currency = float(
+                ((pr > 0.68) & (pg > 0.56) & (pg < 0.80) & (pb > 0.34) & (pb < 0.62) & ((pr - pb) > 0.14)).mean()
+            ) >= 0.06
+            if not (is_unique or is_rare or is_currency):
+                continue
+            bonus = 0.25 if is_unique else (0.16 if is_currency else 0.12)
+            tag = "Unique Loot" if is_unique else ("Currency" if is_currency else "Rare Loot")
             targets.append(UiWorldTarget("loot_high", cx, cy, min(1.0, sc + bonus), tag))
 
     # 2. Detect compact vertical golden quest `!` icon above NPCs in central playfield.
     wy0, wy1 = int(h * 0.14), int(h * 0.72)
     wx0, wx1 = int(w * 0.16), int(w * 0.80)
-    play = rgb[wy0:wy1, wx0:wx1].astype(np.float32) / 255.0
+    play = arr[wy0:wy1, wx0:wx1].astype(np.float32) / 255.0
     pr, pg, pb = play[:, :, 0], play[:, :, 1], play[:, :, 2]
     gold_q = (pr > 0.88) & (pg > 0.76) & (pb < 0.24) & ((pr - pb) > 0.64)
     # Mask out detected loot nameplates so yellow Rare loot labels never collide with NPC `!` icons.
@@ -338,21 +378,35 @@ def detect_world_interactables(
     return targets
 
 
-def read_zone_header_ocr(rgb: np.ndarray) -> str | None:
-    """Optionally read PoE2's top-right zone name via `pytesseract` if installed; returns `None` otherwise."""
+def read_zone_header_ocr(rgb: np.ndarray, *, timeout: float = 0.35) -> str | None:
+    """Optionally read PoE2's top-right zone name via `pytesseract` (bounded timeout); returns `None` otherwise."""
     try:
         import pytesseract  # type: ignore
     except Exception:
         return None
-    h, w = rgb.shape[:2]
+    arr = _ensure_rgb(rgb)
+    if arr is None:
+        return None
+    h, w = arr.shape[:2]
     if h < 120 or w < 240:
         return None
-    crop = rgb[0:int(h * 0.06), int(w * 0.74):w]
+    crop = arr[0:int(h * 0.06), int(w * 0.74):w]
     try:
-        txt = str(pytesseract.image_to_string(Image.fromarray(crop), config="--psm 7")).strip()
+        txt = str(pytesseract.image_to_string(Image.fromarray(crop), config="--psm 7", timeout=timeout)).strip()
         return txt if len(txt) >= 3 else None
     except Exception:
         return None
+
+
+def scan_poe2_safety_fast(frame_pil_or_rgb: Image.Image | np.ndarray) -> tuple[bool, tuple[float, float], bool, bool]:
+    """Sub-millisecond per-tick safety check `(death_screen, resurrect_pos, menu_open, dialog_open)`."""
+    raw_rgb = _ensure_rgb(frame_pil_or_rgb)
+    if raw_rgb is None:
+        return False, (0.50, 0.62), False, False
+    rgb = _downsample_rgb(raw_rgb, target_w=200, target_h=112)
+    dead, res_pos = detect_death_screen(rgb)
+    menu_open, dialog_open = (False, False) if dead else detect_menu_or_dialog(rgb)
+    return dead, res_pos, menu_open, dialog_open
 
 
 def scan_poe2_ui_frame(
@@ -364,27 +418,21 @@ def scan_poe2_ui_frame(
     enable_ocr: bool = False,
 ) -> UiFrameScan:
     """Run all lightweight pixel-only PoE2 UI & minimap analyzers on one frame."""
-    if isinstance(frame_pil_or_rgb, Image.Image):
-        raw_rgb = np.asarray(frame_pil_or_rgb.convert("RGB"), dtype=np.uint8)
-    else:
-        raw_rgb = np.asarray(frame_pil_or_rgb, dtype=np.uint8)
-    if raw_rgb.ndim != 3 or raw_rgb.shape[2] < 3:
+    raw_rgb = _ensure_rgb(frame_pil_or_rgb)
+    if raw_rgb is None:
         return UiFrameScan()
-    raw_rgb = raw_rgb[:, :, :3]
-    # Stride-downsample large HD captures to ~320x180 for < 2 ms CPU overhead while preserving OCR crop resolution.
-    sh = max(1, raw_rgb.shape[0] // 180)
-    sw = max(1, raw_rgb.shape[1] // 320)
-    rgb = raw_rgb[::sh, ::sw]
+    rgb = _downsample_rgb(raw_rgb, target_w=320, target_h=180)
 
     dead, res_pos = detect_death_screen(rgb)
     menu_open, dialog_open = (False, False) if dead else detect_menu_or_dialog(rgb)
-    minimap = MinimapAnalysis() if (dead or menu_open) else analyze_minimap(
+    minimap = MinimapAnalysis() if (dead or menu_open or dialog_open) else analyze_minimap(
         rgb, explore_bias=explore_bias, avoid_dir=avoid_dir,
     )
-    targets = [] if (dead or menu_open) else detect_world_interactables(rgb, det_boxes)
+    targets = [] if (dead or menu_open or dialog_open) else detect_world_interactables(rgb, det_boxes)
     if dead:
         targets = [UiWorldTarget("resurrect", res_pos[0], res_pos[1], 1.0, "Resurrect at Checkpoint")]
-    zone_ocr = read_zone_header_ocr(raw_rgb) if (enable_ocr and not dead) else None
+    # Never invoke synchronous OCR while a death overlay, menu panel, or NPC dialog needs immediate pause/release.
+    zone_ocr = read_zone_header_ocr(raw_rgb) if (enable_ocr and not (dead or menu_open or dialog_open)) else None
     return UiFrameScan(
         death_screen=dead,
         resurrect_pos=res_pos,

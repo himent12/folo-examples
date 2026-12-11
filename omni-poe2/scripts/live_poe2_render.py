@@ -561,7 +561,7 @@ class HudRenderer:
         _pill(d, xr, 12, mode_lbl, m_bg, m_bd, m_fg, font=F_MICRO, h=22)
         macro_d = (tel or {}).get("macro")
         if isinstance(macro_d, dict) and isinstance(macro_d.get("state"), str) and macro_d["state"].strip():
-            mst = truncate_ellipsis(macro_d["state"].strip().upper(), 14)
+            mst = truncate_ellipsis(sanitize_hud_text(macro_d["state"]).upper(), 14)
             m_col = EMERALD_TXT if mst in ("EXPLORE", "TRANSITION", "TOWN") else (
                 VIOLET if mst == "LOOT" else (AMBER if mst in ("UNSTUCK", "MENU", "DIALOG") else CRIMSON)
             )
