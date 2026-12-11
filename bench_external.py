@@ -2,7 +2,7 @@
 """Run any vision model on a FOLO benchmark and submit the entry (docs/BENCH.md, "Who can run").
 
 Fill in `predict` below, then:
-    python examples/bench_external.py --bench bn_3f9a --name my-detector
+    python bench_external.py --bench bn_3f9a --name my-detector
 """
 import argparse
 import json
