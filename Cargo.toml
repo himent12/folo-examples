@@ -1,0 +1,58 @@
+[package]
+name = "folo-examples"
+description = "Worked examples and applications for FOLO (vision, world models, FOLO-Omni, PoE2 60+ Hz Co-Pilot, Colab)"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/himent12/folo-examples"
+authors = ["FOLO contributors"]
+
+[dependencies]
+folo-api = { git = "https://github.com/himent12/folo.git", branch = "main" }
+folo-bench = { git = "https://github.com/himent12/folo.git", branch = "main" }
+folo-core = { git = "https://github.com/himent12/folo.git", branch = "main" }
+folo-data = { git = "https://github.com/himent12/folo.git", branch = "main" }
+folo-gpu = { git = "https://github.com/himent12/folo.git", branch = "main" }
+folo-nn = { git = "https://github.com/himent12/folo.git", branch = "main" }
+folo-omni = { git = "https://github.com/himent12/folo.git", branch = "main" }
+folo-vision = { git = "https://github.com/himent12/folo.git", branch = "main" }
+folo-world = { git = "https://github.com/himent12/folo.git", branch = "main" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp", "webp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+
+[dev-dependencies]
+folo-test-support = { git = "https://github.com/himent12/folo.git", branch = "main" }
+
+[[bin]]
+name = "omni-arena"
+path = "omni-arena/main.rs"
+
+[[bin]]
+name = "omni-dashcam"
+path = "omni-dashcam/main.rs"
+
+[[bin]]
+name = "omni-poe2"
+path = "omni-poe2/main.rs"
+
+[[bin]]
+name = "world-arena"
+path = "world-arena/main.rs"
+
+[[bin]]
+name = "world-game-player"
+path = "world-game-player/main.rs"
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"

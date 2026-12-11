@@ -1,0 +1,12 @@
+/target/
+**/__pycache__/
+*.pyc
+*.folo
+*.fep
+*.mp4
+*.mkv
+*.avi
+work-*/
+.DS_Store
+Cargo.lock
+
