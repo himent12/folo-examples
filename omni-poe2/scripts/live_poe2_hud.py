@@ -38,6 +38,13 @@ from live_poe2_build import (  # noqa: E402
     read_clipboard_text,
     score_item_for_build,
 )
+from live_poe2_campaign import (  # noqa: E402
+    CampaignMacroBrain,
+    DEFAULT_STATE_PATH,
+    find_step_by_act,
+    find_step_by_id,
+    load_campaign_steps,
+)
 from live_poe2_capture import (  # noqa: E402
     HUD_H,
     HUD_W,
@@ -124,6 +131,26 @@ def build_controller_from_args(args: argparse.Namespace, build: dict[str, Any] |
     return DesktopController(cfg)
 
 
+def build_macro_from_args(args: argparse.Namespace) -> CampaignMacroBrain | None:
+    """Construct the two-layer `CampaignMacroBrain` when `--campaign` (or `--act`/`--campaign-step`) is set."""
+    if not (
+        getattr(args, "campaign", False)
+        or getattr(args, "act", None) is not None
+        or getattr(args, "campaign_step", None) is not None
+    ):
+        return None
+    st_path = getattr(args, "campaign_state", None)
+    if st_path is None and getattr(args, "video", None) is None:
+        st_path = DEFAULT_STATE_PATH
+    return CampaignMacroBrain(
+        enabled=True,
+        act=getattr(args, "act", None),
+        step_id=getattr(args, "campaign_step", None),
+        state_path=st_path,
+        enable_ocr=bool(getattr(args, "campaign_ocr", False)),
+    )
+
+
 def format_build_note(build: dict[str, Any] | None, level: int = 45) -> str:
     """Build a concise one-line passive-tree & build summary for the HUD console."""
     if not isinstance(build, dict):
@@ -166,12 +193,14 @@ class FastControlLoop:
         horizon: int,
         sample_steps: int,
         want_imagined_rgb: bool,
+        macro: CampaignMacroBrain | None = None,
     ) -> None:
         self._source_factory = source_factory
         self._client = client
         if hasattr(client, "mark_worker_owned"):
             client.mark_worker_owned()
         self._controller = controller
+        self._macro = macro
         self._min_dt = (1.0 / model_hz) if model_hz > 0.0 else 0.0
         self._lock = threading.Lock()
         self._stop = False
@@ -227,6 +256,28 @@ class FastControlLoop:
             self._err = None
             self._hz = 0.0
             self._controller.release_all()
+
+    def toggle_macro(self) -> bool:
+        """Atomically toggle `CampaignMacroBrain`, invalidate any in-flight tick, and release keys."""
+        with self._lock:
+            if self._macro is None:
+                return False
+            on = self._macro.toggle_enabled()
+            self._reset_gen += 1
+            self._controller.release_all()
+            return on
+
+    def advance_macro_step(self) -> None:
+        with self._lock:
+            if self._macro is not None:
+                self._macro.advance_step()
+                self._controller.release_all()
+
+    def prev_macro_step(self) -> None:
+        with self._lock:
+            if self._macro is not None:
+                self._macro.prev_step()
+                self._controller.release_all()
 
     def consume_rewound_gen(self, last_seen: int) -> int:
         with self._lock:
@@ -286,6 +337,8 @@ class FastControlLoop:
                 self._controller.poll_global_hotkeys()
                 if do_reset:
                     ext.reset()
+                    if self._macro is not None:
+                        self._macro.reset_runtime()
                     ema_dt = 0.0
                     last_video_frame = None
                     self._controller.release_all()
@@ -309,6 +362,8 @@ class FastControlLoop:
                 self._controller.set_target_hwnd(getattr(src, "target_hwnd", None))
                 if isinstance(src, VideoFrameSource) and src.consume_rewound():
                     ext.reset()
+                    if self._macro is not None:
+                        self._macro.reset_runtime()
                     ema_dt = 0.0
                     last_video_frame = None
                     with self._lock:
@@ -342,7 +397,8 @@ class FastControlLoop:
                         self._status_note = note
 
                 try:
-                    hp, mana, act, flow, _ = ext.update(np.asarray(fr, dtype=np.uint8))
+                    fr_rgb = np.asarray(fr, dtype=np.uint8)
+                    hp, mana, act, flow, _ = ext.update(fr_rgb)
                     fa, rx = _infer_flags_for_mode(mode, mode == "fast")
                     t0 = time.perf_counter()
                     infer_kw: dict[str, Any] = {
@@ -358,11 +414,16 @@ class FastControlLoop:
                     if rx:
                         infer_kw["reflex_only"] = True
                     tel, imag = self._client.infer(fr, **infer_kw)
+                    if self._macro is not None and isinstance(tel, dict):
+                        det_boxes = tel.get("cur_boxes") if isinstance(tel.get("cur_boxes"), list) else None
+                        self._macro.scan_if_due(fr_rgb, det_boxes=det_boxes)
                     dt = max(1e-4, time.perf_counter() - t0)
                     ema_dt = dt if ema_dt <= 0.0 else (0.80 * ema_dt + 0.20 * dt)
                     with self._lock:
                         stale = (job_gen != self._reset_gen) or self._reset_req or self._stop or self._paused
                         if not stale:
+                            if self._macro is not None:
+                                tel = self._macro.decide(tel, obs_flow_speed=flow)
                             self._frame = fr
                             self._tel = tel
                             self._imag = imag
@@ -411,6 +472,7 @@ def run_headless(
     mode = getattr(args, "mode", None) or ("fast" if getattr(args, "fast_actor_only", False) else "mpc")
     build = get_build(getattr(args, "build", None)) if getattr(args, "build", None) else None
     build_note = format_build_note(build, int(getattr(args, "level", 45) or 45))
+    macro = build_macro_from_args(args)
     show_cursor = not bool(getattr(args, "no_cursor", False))
     try:
         ext, hud = LiveSignalExtractor(), HudRenderer(client.ready)
@@ -429,11 +491,14 @@ def run_headless(
                 break
             if hasattr(src, "consume_rewound") and src.consume_rewound():
                 ext.reset()
+                if macro is not None:
+                    macro.reset_runtime()
                 hud.reset_history()
                 client.reset()
                 tel, imag, infer_frame, live_hz = None, None, None, 0.0
             if fi % stride == 0 or tel is None:
-                hp, mana, act, flow, _ = ext.update(np.asarray(frame, dtype=np.uint8))
+                fr_rgb = np.asarray(frame, dtype=np.uint8)
+                hp, mana, act, flow, _ = ext.update(fr_rgb)
                 t0 = time.perf_counter()
                 infer_kw: dict[str, Any] = {
                     "hp_pct": hp,
@@ -448,6 +513,8 @@ def run_headless(
                 if rx:
                     infer_kw["reflex_only"] = True
                 tel, imag = client.infer(frame, **infer_kw)
+                if macro is not None:
+                    tel = macro.apply(fr_rgb, tel, obs_flow_speed=flow)
                 infer_frame = frame
                 live_hz = 1.0 / max(1e-4, time.perf_counter() - t0)
             rec.write(
@@ -462,6 +529,7 @@ def run_headless(
                     control_status="DRY-RUN" if show_cursor else "READ-ONLY",
                     show_cursor=show_cursor,
                     build_note=build_note,
+                    macro_note=macro.format_objective_note() if (macro is not None and macro.enabled) else "",
                     horizon_ui=args.horizon,
                     status_note=src.status_note,
                 )
@@ -481,6 +549,7 @@ def run_no_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
     enable_dpi_awareness()
     build = get_build(args.build) if args.build else None
     controller = build_controller_from_args(args, build)
+    macro = build_macro_from_args(args)
     mode = args.mode or ("fast" if args.fast_actor_only else "hybrid")
     runner = FastControlLoop(
         lambda: _make_source(args),
@@ -491,9 +560,11 @@ def run_no_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
         horizon=args.horizon,
         sample_steps=args.sample_steps,
         want_imagined_rgb=False,
+        macro=macro,
     )
+    macro_hdr = f" macro={macro.format_objective_note()}" if (macro is not None and macro.enabled) else ""
     print(
-        f"[FOLO-OMNI 60Hz] mode={mode} status={controller.status_label} "
+        f"[FOLO-OMNI 60Hz] mode={mode} status={controller.status_label}{macro_hdr} "
         f"(F8=Arm/Disarm, F9/Esc=Kill, Ctrl+C=Quit)",
         flush=True,
     )
@@ -514,10 +585,12 @@ def run_no_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
                     print(f"[warn] {err}", flush=True)
                 elif tel:
                     ctrl = tel.get("control") if isinstance(tel.get("control"), dict) else {}
+                    md = tel.get("macro") if isinstance(tel.get("macro"), dict) else None
+                    m_tag = f" | MACRO={md.get('state', '-')}" if md else ""
                     print(
                         f"[tick {tel.get('tick_idx', 0):5d}] {hz:5.1f} Hz | DET {tel.get('detect_ms', 0.0):4.1f}ms | "
-                        f"{tel.get('chosen_action_name', '-'):15s} | aim=({ctrl.get('aim_x', 0.5):.2f},{ctrl.get('aim_y', 0.46):.2f}) | "
-                        f"{controller.status_label}",
+                        f"{tel.get('chosen_action_name', '-'):15s} | aim=({ctrl.get('aim_x', 0.5):.2f},{ctrl.get('aim_y', 0.46):.2f})"
+                        f"{m_tag} | {controller.status_label}",
                         flush=True,
                     )
             time.sleep(0.025)
@@ -536,6 +609,7 @@ def run_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
     build = get_build(args.build) if args.build else None
     build_note = format_build_note(build, args.level)
     controller = build_controller_from_args(args, build)
+    macro = build_macro_from_args(args)
     init_mode = args.mode or ("fast" if args.fast_actor_only else "mpc")
     # Only cycle modes that the running Rust `LiveSession::resolve_tick_mode` can honor per tick.
     if init_mode == "hybrid":
@@ -600,6 +674,7 @@ def run_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
             horizon=args.horizon,
             sample_steps=args.sample_steps,
             want_imagined_rgb=True,
+            macro=macro,
         )
 
         def on_key(ev) -> None:
@@ -633,6 +708,22 @@ def run_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
                     st["item_note"] = ev_item.summary
                 else:
                     st["item_note"] = "Hover a PoE2 item and press Ctrl+C first, then press [C] to score"
+            elif k == "m" and macro is not None:
+                if runner is not None:
+                    runner.toggle_macro()
+                else:
+                    macro.toggle_enabled()
+                    controller.release_all()
+            elif k == "n" and macro is not None:
+                if runner is not None:
+                    runner.advance_macro_step()
+                else:
+                    macro.advance_step()
+            elif k == "g" and macro is not None:
+                if runner is not None:
+                    runner.prev_macro_step()
+                else:
+                    macro.prev_step()
             elif k in ("i", "b", "p", "s"):
                 key_map = {"i": "imag", "b": "boxes", "p": "paused", "s": "sync"}
                 st[key_map[k]] = not st[key_map[k]]
@@ -696,6 +787,7 @@ def run_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
                     control_status=controller.status_label,
                     build_note=build_note,
                     item_note=st["item_note"],
+                    macro_note=macro.format_objective_note() if (macro is not None and macro.enabled) else "",
                     horizon_ui=st["horizon"],
                     status_note=display_note,
                     error_msg=err,
@@ -764,6 +856,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ("--level", dict(type=int, default=45, help="Character level (1..100) for passive-tree guidance")),
         ("--list-builds", dict(action="store_true", help="List curated current-meta PoE2 SSF builds and exit")),
         ("--score-item", dict(type=Path, default=None, help="Score a PoE2 Ctrl+C item text file against --build and exit")),
+        ("--campaign", dict(action="store_true", help="Enable two-layer Campaign Macro-Brain (navigation, loot, unstuck, respawn, Acts 1-6)")),
+        ("--act", dict(type=int, default=None, help="Start/jump Campaign Macro-Brain to Act 1..6 (implies --campaign)")),
+        ("--campaign-step", dict(default=None, help="Start/jump Campaign Macro-Brain to a specific step id (implies --campaign)")),
+        ("--campaign-state", dict(type=Path, default=None, help="Path to persist campaign progress JSON")),
+        ("--campaign-ocr", dict(action="store_true", help="Enable optional pytesseract zone-header OCR auto-advance")),
+        ("--list-campaign", dict(action="store_true", help="List the curated PoE2 Acts 1-6 campaign route and permanent rewards, then exit")),
     ):
         ap.add_argument(flag, **kw)
     return ap
@@ -778,14 +876,26 @@ def validate_cli_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> 
             get_build(args.build)
         except ValueError as exc:
             ap.error(str(exc))
+    if getattr(args, "act", None) is not None:
+        try:
+            find_step_by_act(load_campaign_steps(), args.act)
+        except ValueError as exc:
+            ap.error(str(exc))
+    if getattr(args, "campaign_step", None) is not None:
+        try:
+            find_step_by_id(load_campaign_steps(), args.campaign_step)
+        except ValueError as exc:
+            ap.error(str(exc))
+    if getattr(args, "campaign_state", None) is not None and args.campaign_state.is_dir():
+        ap.error(f"--campaign-state must be a file path, not a directory: {args.campaign_state}")
     if getattr(args, "score_item", None) is not None and not args.score_item.is_file():
         ap.error(f"--score-item file not found: {args.score_item}")
-    if getattr(args, "list_builds", False) or getattr(args, "score_item", None) is not None:
+    if getattr(args, "list_builds", False) or getattr(args, "list_campaign", False) or getattr(args, "score_item", None) is not None:
         return args
     if args.mode is None:
         if args.fast_actor_only:
             args.mode = "fast"
-        elif getattr(args, "no_gui", False) or getattr(args, "enable_control", False):
+        elif getattr(args, "no_gui", False) or getattr(args, "enable_control", False) or getattr(args, "campaign", False) or getattr(args, "act", None) is not None or getattr(args, "campaign_step", None) is not None:
             args.mode = "hybrid"
         else:
             args.mode = "mpc"
@@ -831,6 +941,14 @@ def main() -> None:
             b = get_build(bid)
             print(f"  {bid:24s} | {tier:15s} | {name} ({b.get('ascendancy', '')})")
             print(f"    Tree (Lv{args.level}): {get_passive_recommendation(b, args.level)}")
+        return
+    if args.list_campaign:
+        for st in load_campaign_steps():
+            tag = "TOWN" if st.is_town else f"Lv{st.target_level:02d}"
+            print(f"  Act {st.act} | {st.id:26s} | {tag:4s} | {st.zone_name}")
+            print(f"         Goal: {st.objective}")
+            if st.permanent_reward:
+                print(f"         Bonus: {st.permanent_reward}")
         return
     if args.score_item is not None:
         b = get_build(args.build)

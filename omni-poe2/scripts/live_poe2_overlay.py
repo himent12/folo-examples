@@ -65,6 +65,16 @@ def draw_virtual_cursor(
         col, tag = CYAN, "AIM \u00b7 KITE"
     elif cmode == "evade_vector":
         col, tag = AMBER, "AIM \u00b7 EVADE"
+    elif cmode == "nav_explore":
+        col, tag = EMERALD_TXT, "NAV \u00b7 EXPLORE"
+    elif cmode == "nav_loot":
+        col, tag = VIOLET, "NAV \u00b7 LOOT"
+    elif cmode == "nav_exit":
+        col, tag = CYAN, "NAV \u00b7 EXIT"
+    elif cmode == "nav_unstuck":
+        col, tag = AMBER, "NAV \u00b7 UNSTUCK"
+    elif cmode == "nav_respawn":
+        col, tag = CRIMSON, "NAV \u00b7 RESPAWN"
     else:
         col, tag = MUTED, "AIM \u00b7 GUARD"
 
@@ -142,7 +152,7 @@ def draw_live_keybind_strip(
     ]
     st_lbl = str(control_status or "READ-ONLY").upper()
     is_armed = "ARMED" in st_lbl and "DISARMED" not in st_lbl
-    is_warn = any(w in st_lbl for w in ("OVERRIDE", "KILLED", "UNFOCUSED", "RETRY"))
+    is_warn = any(w in st_lbl for w in ("OVERRIDE", "KILLED", "UNFOCUSED", "RETRY", "PAUSED"))
     st_col = EMERALD_TXT if is_armed else (AMBER if is_warn else DIM)
 
     cap_ws = [max(20, text_w(od, lbl, font_micro) + 12) for lbl, _, _ in caps]
