@@ -523,6 +523,11 @@ class DesktopController:
                 ok = self.release_all()
                 self._status = "ARMED · NO CTRL" if ok else "RELEASE RETRY"
                 return self._status
+            # Macro menu/dialog/town safety guard: release all keys AND leave the OS mouse untouched.
+            if _strict_bool(ctrl.get("pause_inputs"), False):
+                ok = self.release_all()
+                self._status = "MACRO PAUSED" if ok else "RELEASE RETRY"
+                return self._status
 
             buttons = ctrl.get("buttons") if isinstance(ctrl.get("buttons"), dict) else {}
             rx, ry, rw, rh = rect

@@ -463,6 +463,41 @@ python omni-poe2/scripts/live_poe2_hud.py \
   --work-dir work-omni-poe2 --out-subdir out_v3 --device gpu --tensor-cores --f16
 ```
 
+### Two-Layer Campaign Macro-Brain (`poe2_campaign.json` + `live_poe2_vision_ui.py` + `live_poe2_campaign.py`)
+
+Pass `--campaign` (or `--act <1..6>` / `--campaign-step <id>`) to layer a lightweight ~4 Hz **Campaign Macro-Brain**
+on top of the 60+ Hz `FoloOmniModel` combat reflex loop (still strictly pure RGB screen pixels + opt-in user-space
+`SendInput` — zero memory reads, zero hooks):
+
+- **Instant 60+ Hz System-1 Combat Handoff (`COMBAT`):** Whenever `FoloOmniModel` sees enemies, AoEs, or projectiles
+  (or `risk >= 0.35` / `hp < 72%`), the macro brain passes 100% of raw 60+ Hz combat control straight through with a
+  `0.45 s` post-combat hysteresis window.
+- **Minimap Fog-of-War Explorer & Marker Navigation (`EXPLORE` / `TRANSITION` / `TOWN`):** Reads PoE2's top-right
+  corner minimap into 8 angular sectors to steer toward open walkable fog-of-war frontiers while tracking orange zone
+  exits, blue waypoints, and golden quest `!` markers; suppresses combat attacks inside town hubs.
+- **High-Value Loot Pickup (`LOOT`), Multi-Stage Wall Unstuck (`UNSTUCK`), Death Recovery (`RESPAWN`) & Menu Guard (`MENU`/`DIALOG`):**
+  Collects out-of-combat Unique/Rare/Currency loot plates (with a 2.2 s spatial timeout blacklist), escapes blocked
+  corners via `+90° + Dodge Roll` → `-90°` → `180°` sweeps when optical flow stalls, clicks *Resurrect at Checkpoint*
+  on death screens, and immediately pauses all automated inputs while inventory/passive/dialog panels are open.
+- **Acts 1–3 Zone Route & Permanent Bonuses (+ Act 4 & Acts 5–6 Transition Milestones):** Tracks detailed zone-by-zone
+  milestones and permanent character bonuses across Acts 1–3 plus Act 4 Kingsmarch/Karui and high-level Acts 5–6
+  endgame transition placeholders (saved atomically to `~/.folo/poe2_campaign_state.json`), with optional non-blocking
+  2-tick debounced `--campaign-ocr` (`pytesseract`, bounded timeout) zone-header auto-advance and `[M]` toggle / `[N]`
+  next-step / `[G]` previous-step hotkeys. Spending passive skill points (`P`), cutting/slotting gems, choosing
+  permanent quest rewards in NPC dialogs, and grading/equipping items (`Ctrl+C` + `[C]`) remain manual co-pilot steps
+  (inputs pause on the very first frame a menu or dialog opens).
+
+```sh
+# Print the curated Acts 1-3 campaign route & permanent character bonuses (+ Act 4 & Acts 5-6 milestones)
+python omni-poe2/scripts/live_poe2_hud.py --list-campaign
+
+# Run full Two-Layer Campaign Macro + 60+ Hz Combat (DRY-RUN by default; add --enable-control + F8 to arm)
+python omni-poe2/scripts/live_poe2_hud.py \
+  --window "Path of Exile 2" --campaign --act 1 \
+  --build ed_contagion_lich --level 12 \
+  --work-dir work-omni-poe2 --out-subdir out_v3 --device gpu --tensor-cores --f16
+```
+
 ### Curated PoE2 SSF Builds & Weapon/Gear Scorer (`poe2_builds.json` + `live_poe2_build.py`)
 
 Includes six current-meta PoE2 SSF / endgame build profiles (`ed_contagion_lich`, `shield_wall_smith`,
@@ -476,11 +511,14 @@ rate the item `0–100` (`S` UPGRADE → `D` VENDOR) with pDPS/eDPS, `+Skill Lev
 - **Capture sources (pick one):** `--window <title-substring>` (default `"Path of Exile 2"`), `--monitor <1-based-index>`,
   `--region <x,y,w,h>`, or `--video <path.mp4>` (loops by default with automatic temporal-memory reset on wrap; pass
   `--no-loop` to stop at EOF, or `--headless-out <out.mp4>` with optional `--out-fps <N>`).
-- **Cadence & control knobs:** `--mode <reflex|hybrid|fast|mpc>` (defaults to `hybrid` when `--enable-control` or
-  `--no-gui` is set, else `mpc`), `--reflex-stride <N>` (default `15`), `--model-hz <Hz>` (defaults to `60.0` in
-  `reflex`/`hybrid`, `4.0` in `mpc`; `0` = uncapped), `--enable-control`, `--move-style <wasd|click>`, `--no-gui`,
-  `--no-cursor`, `--build <id>`, `--level <1..100>`, `--list-builds`, `--score-item <path>`, `--horizon <1..4>`,
-  `--sample-steps <1..8>`, `--fast-actor-only`, `--full-encode-prior`, `--target-fps <N>`.
+- **Cadence & control knobs:** `--mode <reflex|hybrid|fast|mpc>` (defaults to `hybrid` when `--enable-control`,
+  `--no-gui`, or any campaign flag `--campaign` / `--act` / `--campaign-step` / `--campaign-state` / `--campaign-ocr`
+  is set, else `mpc`), `--reflex-stride <N>` (default `15`),
+  `--model-hz <Hz>` (defaults to `60.0` in `reflex`/`hybrid`, `4.0` in `mpc`; `0` = uncapped), `--enable-control`,
+  `--move-style <wasd|click>`, `--no-gui`, `--no-cursor`, `--build <id>`, `--level <1..100>`, `--list-builds`,
+  `--score-item <path>`, `--campaign`, `--act <1..6>`, `--campaign-step <id>`, `--campaign-state <path>`,
+  `--campaign-ocr`, `--list-campaign`, `--horizon <1..4>`, `--sample-steps <1..8>`, `--fast-actor-only`,
+  `--full-encode-prior`, `--target-fps <N>`.
 - **Interactive hotkeys:**
 
 | Key | Action |
@@ -488,6 +526,8 @@ rate the item `0–100` (`S` UPGRADE → `D` VENDOR) with pDPS/eDPS, `+Skill Lev
 | `F8` | Arm / disarm opt-in Win32 `SendInput` control (global hotkey when `--enable-control` is set) |
 | `F9` / `Esc` | Emergency kill-switch: immediately disarm and release all held keys & mouse buttons (`Esc` also quits when HUD focused) |
 | `Q` | Cleanly shut down the RPC engine, release all inputs, and close the HUD |
+| `M` | Toggle the Two-Layer Campaign Macro-Brain on / off (releases held inputs immediately) |
+| `N` / `G` | Advance to the next (`N`) or return to the previous (`G`) Acts 1–6 campaign milestone |
 | `C` | Score the PoE2 item currently on your clipboard (`Ctrl+C` in-game) against the active `--build` |
 | `Space` | Reset `TemporalDetectEngine` recurrent memory, signal extractor, and HUD sparklines |
 | `F` | Cycle runtime engine mode (among modes supported by the active Rust `LiveSession`) |

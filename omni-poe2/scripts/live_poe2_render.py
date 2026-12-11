@@ -462,6 +462,7 @@ class HudRenderer:
         show_cursor: bool = True,
         build_note: str = "",
         item_note: str = "",
+        macro_note: str = "",
         horizon_ui: int = 2,
         status_note: str = "",
         error_msg: str | None = None,
@@ -505,7 +506,7 @@ class HudRenderer:
         )
         self._draw_header(d, tel, live_hz, paused, recording, fast_actor_ui, mode_ui, control_status, horizon_ui, sync_viewport)
         self._draw_viewport(canvas, d, vp_frame, tel, cur_disp, fut_disp, hp, risk, show_boxes and not scene_cut, show_cursor and not scene_cut, control_status, scene_cut, status_note, error_msg)
-        self._draw_console(canvas, d, tel, branches, cur_disp, hp, risk, exact_sc, valid_mask, status_note, build_note, item_note, control_status)
+        self._draw_console(canvas, d, tel, branches, cur_disp, hp, risk, exact_sc, valid_mask, status_note, build_note, item_note, macro_note, control_status)
         self._draw_sidebar(canvas, d, tel, branches, imag_pil, cur_disp, fut_disp, hp, mana, risk, exact_sc, valid_mask, show_imag, horizon_ui)
         return canvas
 
@@ -520,7 +521,7 @@ class HudRenderer:
         x += text_w(d, "PoE2 Co-Pilot", F_SUB) + 12
         st_lbl = str(control_status or "READ-ONLY").upper()
         is_armed = "ARMED" in st_lbl and "DISARMED" not in st_lbl
-        is_warn = any(k in st_lbl for k in ("OVERRIDE", "KILLED", "UNFOCUSED", "RETRY"))
+        is_warn = any(k in st_lbl for k in ("OVERRIDE", "KILLED", "UNFOCUSED", "RETRY", "PAUSED"))
         st_bg = (52, 18, 22) if is_armed else ((46, 30, 12) if is_warn else (14, 34, 26))
         st_bd = CRIMSON if is_armed else (AMBER if is_warn else (34, 96, 70))
         st_fg = (254, 202, 202) if is_armed else (AMBER if is_warn else EMERALD_TXT)
@@ -558,6 +559,16 @@ class HudRenderer:
         m_w = text_w(d, mode_lbl, F_MICRO) + 14
         xr -= m_w + 8
         _pill(d, xr, 12, mode_lbl, m_bg, m_bd, m_fg, font=F_MICRO, h=22)
+        macro_d = (tel or {}).get("macro")
+        if isinstance(macro_d, dict) and isinstance(macro_d.get("state"), str) and macro_d["state"].strip():
+            mst = truncate_ellipsis(sanitize_hud_text(macro_d["state"]).upper(), 14)
+            m_col = EMERALD_TXT if mst in ("EXPLORE", "TRANSITION", "TOWN") else (
+                VIOLET if mst == "LOOT" else (AMBER if mst in ("UNSTUCK", "MENU", "DIALOG") else CRIMSON)
+            )
+            ml = f"MACRO \u00b7 {mst}"
+            mw = text_w(d, ml, F_MICRO) + 14
+            xr -= mw + 6
+            _pill(d, xr, 12, ml, (14, 24, 34), m_col, m_col, font=F_MICRO, h=22)
         for on, lbl, bg_c, bd_c, fg_c in (
             (recording, "REC", (56, 16, 22), CRIMSON, (254, 202, 202)),
             (paused, "PAUSED", (48, 34, 12), AMBER, AMBER),
@@ -674,7 +685,7 @@ class HudRenderer:
         canvas.paste(Image.alpha_composite(vp, ov).convert("RGB"), (VIEW_X, VIEW_Y))
         d.rounded_rectangle([VIEW_X, VIEW_Y, VIEW_X + VIEW_W, VIEW_Y + VIEW_H], radius=6, outline=LINE, width=1)
 
-    def _draw_console(self, canvas, d, tel, branches, cur_disp, hp, risk, exact_sc, valid_mask, status_note, build_note="", item_note="", control_status="READ-ONLY") -> None:
+    def _draw_console(self, canvas, d, tel, branches, cur_disp, hp, risk, exact_sc, valid_mask, status_note, build_note="", item_note="", macro_note="", control_status="READ-ONLY") -> None:
         _card(d, CONS_X, CONS_Y, CONS_W, CONS_H, "TEMPORAL TELEMETRY")
         split_x = CONS_X + 356
         d.line([(split_x, CONS_Y + 12), (split_x, CONS_Y + CONS_H - 36)], fill=LINE_SUBTLE, width=1)
@@ -761,6 +772,8 @@ class HudRenderer:
                 l2 = "Heuristic guard active (non-finite model output suppressed)"
             if item_note:
                 obs_s = item_note
+            elif macro_note:
+                obs_s = macro_note
             elif build_note:
                 obs_s = build_note
             else:
@@ -787,13 +800,19 @@ class HudRenderer:
         ky = CONS_Y + CONS_H - 28
         d.line([(CONS_X + 12, ky - 6), (CONS_X + CONS_W - 12, ky - 6)], fill=LINE_SUBTLE, width=1)
         kx = CONS_X + 14
-        for key, desc in (("F", "Mode"), ("H", "Horiz"), ("B", "Boxes"), ("C", "Item"), ("Space", "Reset"), ("F8", "Arm"), ("F9", "Kill"), ("R", "Rec"), ("Q", "Quit")):
+        keycaps = [("F", "Mode"), ("H", "Horiz"), ("B", "Boxes"), ("C", "Item"), ("Space", "Reset"), ("F8", "Arm"), ("F9", "Kill"), ("R", "Rec"), ("Q", "Quit")]
+        if macro_note or (isinstance((tel or {}).get("macro"), dict)):
+            keycaps.extend([("M", "Macro"), ("N", "Next")])
+        for key, desc in keycaps:
             kw = text_w(d, key, F_TINY) + 10
+            dw = text_w(d, desc, F_TINY)
+            if kx + kw + 4 + dw > CONS_X + CONS_W - 10:
+                break
             d.rounded_rectangle([kx, ky, kx + kw, ky + 17], radius=3, fill=RAISED, outline=LINE_STRONG, width=1)
             _draw_text(d, (kx + 5, ky + 2), key, fill=FG, font=F_TINY)
             kx += kw + 4
             _draw_text(d, (kx, ky + 2), desc, fill=DIM, font=F_TINY)
-            kx += text_w(d, desc, F_TINY) + 12
+            kx += dw + 12
 
     def _draw_sidebar(self, canvas, d, tel, branches, imag_pil, cur_disp, fut_disp, hp, mana, risk, exact_sc, valid_mask, show_imag, horizon_ui) -> None:
         # Card 1: Imagined Future PIP (or 60Hz Tactical Radar in Reflex/Hybrid) + structured metadata
