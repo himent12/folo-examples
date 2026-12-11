@@ -27,7 +27,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from live_poe2_vision_ui import UiFrameScan, UiWorldTarget, scan_poe2_safety_fast, scan_poe2_ui_frame
+from live_poe2_vision_ui import UiFrameScan, UiWorldTarget, read_zone_header_ocr, scan_poe2_safety_fast, scan_poe2_ui_frame
 
 _CAMPAIGN_JSON = Path(__file__).resolve().with_name("poe2_campaign.json")
 DEFAULT_STATE_PATH = Path.home() / ".folo" / "poe2_campaign_state.json"
@@ -261,6 +261,12 @@ class CampaignMacroBrain:
         else:
             init_step = self._steps[0]
         self._idx = self._by_id[init_step.id]
+        self._furthest_idx = self._idx
+
+        # Serialized disk persistence state (never acquired inside `FastControlLoop._lock`).
+        self._save_lock = threading.Lock()
+        self._save_seq: int = 0
+        self._last_persisted_seq: int = 0
 
         # Runtime state (protected by `self._lock`).
         self._scan_gen: int = 0
@@ -274,6 +280,7 @@ class CampaignMacroBrain:
         self._stuck_since: float | None = None
         self._was_moving: bool = False
         self._was_approaching_click: bool = False
+        self._respawn_primed: bool = False
         self._unstuck_until: float = -1e9
         self._unstuck_dir: tuple[float, float] = (0.0, 0.0)
         self._unstuck_stage: int = 0
@@ -285,6 +292,8 @@ class CampaignMacroBrain:
         self._loot_blacklist: dict[tuple[int, int], float] = {}
         self._ocr_cand_id: str | None = None
         self._ocr_cand_hits: int = 0
+        self._ocr_inflight: bool = False
+        self._ocr_pending: tuple[int, str | None] | None = None
         self._macro_state: str = "TOWN" if init_step.is_town else "EXPLORE"
         self._status_detail: str = init_step.objective
 
@@ -315,6 +324,7 @@ class CampaignMacroBrain:
         self._stuck_since = None
         self._was_moving = False
         self._was_approaching_click = False
+        self._respawn_primed = False
         self._unstuck_until = -1e9
         self._unstuck_stage = 0
         self._avoid_dir = None
@@ -323,14 +333,23 @@ class CampaignMacroBrain:
         self._loot_blacklist.clear()
         self._ocr_cand_id = None
         self._ocr_cand_hits = 0
+        self._ocr_pending = None
 
-    def persist_progress(self, step_id: str, completed: list[str]) -> None:
-        """Persist a progress snapshot outside locks."""
-        save_campaign_progress(self._state_path, step_id, completed)
+    def _next_save_snapshot_locked(self, step_id: str) -> tuple[int, str, list[str]]:
+        self._save_seq += 1
+        return self._save_seq, step_id, list(self._completed)
 
-    def snapshot_progress(self) -> tuple[str, list[str]]:
+    def persist_progress(self, seq: int, step_id: str, completed: list[str]) -> None:
+        """Persist a progress snapshot outside engine locks with strict monotonic sequence ordering."""
+        with self._save_lock:
+            if seq < self._last_persisted_seq:
+                return
+            save_campaign_progress(self._state_path, step_id, completed)
+            self._last_persisted_seq = seq
+
+    def snapshot_progress(self) -> tuple[int, str, list[str]]:
         with self._lock:
-            return self._steps[self._idx].id, list(self._completed)
+            return self._save_seq, self._steps[self._idx].id, list(self._completed)
 
     def set_enabled(self, on: bool) -> bool:
         with self._lock:
@@ -354,10 +373,11 @@ class CampaignMacroBrain:
                 self._idx = self._by_id[cur.next_step_id]
             elif self._idx + 1 < len(self._steps):
                 self._idx += 1
+            self._furthest_idx = self._idx
             nxt = self._steps[self._idx]
             self._heading = nxt.explore_bias
             self._clear_transient_state_locked(bump_scan_gen=True, clear_scan=True)
-            snap = (nxt.id, list(self._completed))
+            snap = self._next_save_snapshot_locked(nxt.id)
         if persist:
             self.persist_progress(*snap)
         return nxt
@@ -367,16 +387,17 @@ class CampaignMacroBrain:
         with self._lock:
             if self._idx > 0:
                 self._idx -= 1
+            self._furthest_idx = self._idx
             cur = self._steps[self._idx]
             self._heading = cur.explore_bias
             self._clear_transient_state_locked(bump_scan_gen=True, clear_scan=True)
-            snap = (cur.id, list(self._completed))
+            snap = self._next_save_snapshot_locked(cur.id)
         if persist:
             self.persist_progress(*snap)
         return cur
 
     def reset_runtime(self) -> None:
-        """Clear transient navigation timers (e.g. on `[Space]` reset or video rewind)."""
+        """Clear transient navigation timers (e.g. on `[Space]` reset, `[P]` pause, or video rewind)."""
         with self._lock:
             self._last_combat_t = -1e9
             self._clear_transient_state_locked(bump_scan_gen=True, clear_scan=True)
@@ -453,15 +474,45 @@ class CampaignMacroBrain:
             return True
         return False
 
+    def _maybe_start_async_ocr(self, frame_pil_or_rgb: Image.Image | np.ndarray, scan_gen: int) -> None:
+        """Dispatch non-blocking background zone-header OCR (at most 1 in-flight thread) so 60 Hz safety never stalls."""
+        with self._lock:
+            if self._ocr_inflight or not self._enabled or scan_gen != self._scan_gen:
+                return
+            self._ocr_inflight = True
+        try:
+            rgb_copy = np.asarray(
+                frame_pil_or_rgb.convert("RGB") if isinstance(frame_pil_or_rgb, Image.Image) else frame_pil_or_rgb,
+                dtype=np.uint8,
+            ).copy()
+        except Exception:
+            with self._lock:
+                self._ocr_inflight = False
+            return
+
+        def _worker() -> None:
+            txt: str | None = None
+            try:
+                txt = read_zone_header_ocr(rgb_copy)
+            finally:
+                with self._lock:
+                    if self._enabled and self._scan_gen == scan_gen:
+                        self._ocr_pending = (scan_gen, txt)
+                    self._ocr_inflight = False
+
+        threading.Thread(target=_worker, name="folo-campaign-ocr", daemon=True).start()
+
     def prepare_scan(
         self,
         frame_pil_or_rgb: Image.Image | np.ndarray | None,
         det_boxes: list[dict[str, Any]] | None = None,
+        *,
+        async_ocr: bool = False,
     ) -> tuple[int, UiFrameScan, bool] | None:
         """Run lock-free per-tick safety check (<0.4 ms) and ~4 Hz full pixel scan without mutating state.
 
-        Returns `(scan_gen, scan, is_full_scan)` for atomic commit via `commit_scan_and_decide(...)`,
-        or `None` when disabled / no update is needed.
+        When `async_ocr=True` (used by the live 60+ Hz loop), OCR executes in a single non-blocking
+        background slot so menu/dialog/death release is never delayed by Tesseract latency.
         """
         if frame_pil_or_rgb is None:
             return None
@@ -497,8 +548,10 @@ class CampaignMacroBrain:
             det_boxes=det_boxes if isinstance(det_boxes, list) else None,
             explore_bias=explore_bias,
             avoid_dir=avoid_dir,
-            enable_ocr=enable_ocr,
+            enable_ocr=(enable_ocr and not async_ocr),
         )
+        if enable_ocr and async_ocr and not (full_scan.death_screen or full_scan.menu_open or full_scan.dialog_open):
+            self._maybe_start_async_ocr(frame_pil_or_rgb, scan_gen)
         return scan_gen, full_scan, True
 
     def scan_if_due(
@@ -515,48 +568,72 @@ class CampaignMacroBrain:
         if to_save is not None:
             self.persist_progress(*to_save)
 
-    def _commit_scan_locked(self, pending: tuple[int, UiFrameScan, bool] | None) -> tuple[str, list[str]] | None:
-        if pending is None or not self._enabled:
+    def _apply_ocr_text_locked(self, ocr_text: str | None) -> tuple[int, str, list[str]] | None:
+        if not ocr_text:
+            self._ocr_cand_id = None
+            self._ocr_cand_hits = 0
             return None
-        scan_gen, scan, is_full = pending
-        if scan_gen != self._scan_gen:
-            return None
-        self._last_scan = scan
-        if is_full:
-            self._last_scan_t = float(self._clock())
-        else:
-            # Immediate safety override: keep full scan eligible once menu/dialog/death clears.
-            self._last_scan_t = -1e9
-            return None
-
-        if scan.zone_ocr:
-            cur_step = self._steps[self._idx]
-            matched = match_step_by_zone_text(self._steps, scan.zone_ocr)
-            if matched is not None and matched.id != cur_step.id:
-                if matched.id == self._ocr_cand_id:
-                    self._ocr_cand_hits += 1
-                else:
-                    self._ocr_cand_id = matched.id
-                    self._ocr_cand_hits = 1
-                if self._ocr_cand_hits >= 2:
-                    m_idx = self._by_id[matched.id]
-                    if m_idx > self._idx or matched.is_town:
-                        advancing = m_idx > self._idx
-                        if advancing and cur_step.id not in self._completed:
-                            self._completed.append(cur_step.id)
-                        self._idx = m_idx
-                        nxt = self._steps[self._idx]
-                        self._heading = nxt.explore_bias
-                        self._clear_transient_state_locked(bump_scan_gen=False, clear_scan=False)
-                        if advancing:
-                            return nxt.id, list(self._completed)
+        cur_step = self._steps[self._idx]
+        matched = match_step_by_zone_text(self._steps, ocr_text)
+        if matched is not None and matched.id != cur_step.id:
+            if matched.id == self._ocr_cand_id:
+                self._ocr_cand_hits += 1
             else:
-                self._ocr_cand_id = None
-                self._ocr_cand_hits = 0
+                self._ocr_cand_id = matched.id
+                self._ocr_cand_hits = 1
+            if self._ocr_cand_hits >= 2:
+                m_idx = self._by_id[matched.id]
+                if m_idx > self._idx or matched.is_town:
+                    advancing_high_water = m_idx > self._furthest_idx
+                    if m_idx > self._idx and cur_step.id not in self._completed:
+                        self._completed.append(cur_step.id)
+                    self._idx = m_idx
+                    if advancing_high_water:
+                        self._furthest_idx = m_idx
+                    nxt = self._steps[self._idx]
+                    self._heading = nxt.explore_bias
+                    self._clear_transient_state_locked(bump_scan_gen=False, clear_scan=False)
+                    if advancing_high_water:
+                        return self._next_save_snapshot_locked(nxt.id)
         else:
             self._ocr_cand_id = None
             self._ocr_cand_hits = 0
         return None
+
+    def _commit_scan_locked(self, pending: tuple[int, UiFrameScan, bool] | None) -> tuple[int, str, list[str]] | None:
+        if not self._enabled:
+            return None
+        to_save: tuple[int, str, list[str]] | None = None
+        if pending is not None:
+            scan_gen, scan, is_full = pending
+            if scan_gen != self._scan_gen:
+                return None
+            self._last_scan = scan
+            if not is_full:
+                # Immediate safety override: clear pending OCR debounce and resume full scanning once overlay closes.
+                self._last_scan_t = -1e9
+                self._ocr_cand_id = None
+                self._ocr_cand_hits = 0
+                self._ocr_pending = None
+                return None
+            self._last_scan_t = float(self._clock())
+            if scan.zone_ocr:
+                to_save = self._apply_ocr_text_locked(scan.zone_ocr)
+            elif not self._ocr_inflight and self._ocr_pending is None:
+                self._ocr_cand_id = None
+                self._ocr_cand_hits = 0
+
+        # Consume any non-blocking background OCR result whose generation is still current.
+        if self._ocr_pending is not None:
+            o_gen, o_txt = self._ocr_pending
+            self._ocr_pending = None
+            if o_gen == self._scan_gen and not (
+                self._last_scan.death_screen or self._last_scan.menu_open or self._last_scan.dialog_open
+            ):
+                res = self._apply_ocr_text_locked(o_txt)
+                if res is not None:
+                    to_save = res
+        return to_save
 
     def commit_scan_and_decide(
         self,
@@ -564,7 +641,7 @@ class CampaignMacroBrain:
         tel: dict[str, Any] | None,
         *,
         obs_flow_speed: float | None = None,
-    ) -> tuple[dict[str, Any] | None, tuple[str, list[str]] | None]:
+    ) -> tuple[dict[str, Any] | None, tuple[int, str, list[str]] | None]:
         """Atomically commit a prepared scan and run the state machine; returns `(tel_out, progress_to_save)`."""
         if not isinstance(tel, dict):
             return tel, None
@@ -632,16 +709,25 @@ class CampaignMacroBrain:
             }
             return out
 
-        # 1. Highest priority: Death screen -> click Resurrect at Checkpoint safely.
+        # 1. Highest priority: Death screen -> release any held combat keys on tick 1, then click Resurrect cleanly.
         if scan.death_screen:
             self._stuck_since = None
             self._unstuck_until = -1e9
             self._was_approaching_click = False
+            if not self._respawn_primed:
+                self._respawn_primed = True
+                self._click_until = -1e9
+                self._click_kind = ""
+                ctrl = self._make_nav_control(
+                    dx=0.0, dy=0.0, cursor_mode="nav_respawn", aim_xy=scan.resurrect_pos, click_lmb=False, pause_inputs=True, hero_xy=hero_xy,
+                )
+                return _attach(ctrl, "RESPAWN", "Death detected · releasing combat inputs before respawn", force_valid=True, moving=False)
             pulse = self._pulse_click(now, "respawn", cooldown_s=1.50)
             ctrl = self._make_nav_control(
                 dx=0.0, dy=0.0, cursor_mode="nav_respawn", aim_xy=scan.resurrect_pos, click_lmb=pulse, hero_xy=hero_xy,
             )
             return _attach(ctrl, "RESPAWN", "Death detected · clicking Resurrect at Checkpoint", force_valid=True, moving=False)
+        self._respawn_primed = False
 
         # 2. Safety guard: Pause ALL inputs (and leave OS mouse free) when menu or NPC dialog is open.
         if scan.menu_open or scan.dialog_open:
@@ -665,7 +751,8 @@ class CampaignMacroBrain:
                 self._active_loot_key = None
                 self._click_until = -1e9
                 self._click_kind = ""
-                self._was_approaching_click = False
+                # Ensure a clean LMB-up release gap if transitioning directly from held combat LMB to loot/NPC click.
+                self._was_approaching_click = True
                 return _attach(None, "COMBAT", "System-1 60Hz combat active", moving=False)
 
         # 4. Safe out-of-combat high-value loot pickup (non-town).

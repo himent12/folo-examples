@@ -479,16 +479,16 @@ on top of the 60+ Hz `FoloOmniModel` combat reflex loop (still strictly pure RGB
   Collects out-of-combat Unique/Rare/Currency loot plates (with a 2.2 s spatial timeout blacklist), escapes blocked
   corners via `+90° + Dodge Roll` → `-90°` → `180°` sweeps when optical flow stalls, clicks *Resurrect at Checkpoint*
   on death screens, and immediately pauses all automated inputs while inventory/passive/dialog panels are open.
-- **Acts 1–4 Zone Route & Permanent Bonuses (+ Acts 5–6 Transition Placeholders):** Tracks detailed zone-by-zone
-  milestones and permanent character bonuses across Acts 1–4 plus high-level Acts 5–6 endgame transition placeholders
-  (saved atomically to `~/.folo/poe2_campaign_state.json`), with optional 2-tick debounced `--campaign-ocr`
-  (`pytesseract`, bounded timeout) zone-header auto-advance and `[M]` toggle / `[N]` next-step / `[G]` previous-step
-  hotkeys. Spending passive skill points (`P`), cutting/slotting gems, choosing permanent quest rewards in NPC dialogs,
-  and grading/equipping items (`Ctrl+C` + `[C]`) remain manual co-pilot steps (inputs pause on the very first frame a
-  menu or dialog opens).
+- **Acts 1–3 Zone Route & Permanent Bonuses (+ Act 4 & Acts 5–6 Transition Milestones):** Tracks detailed zone-by-zone
+  milestones and permanent character bonuses across Acts 1–3 plus Act 4 Kingsmarch/Karui and high-level Acts 5–6
+  endgame transition placeholders (saved atomically to `~/.folo/poe2_campaign_state.json`), with optional non-blocking
+  2-tick debounced `--campaign-ocr` (`pytesseract`, bounded timeout) zone-header auto-advance and `[M]` toggle / `[N]`
+  next-step / `[G]` previous-step hotkeys. Spending passive skill points (`P`), cutting/slotting gems, choosing
+  permanent quest rewards in NPC dialogs, and grading/equipping items (`Ctrl+C` + `[C]`) remain manual co-pilot steps
+  (inputs pause on the very first frame a menu or dialog opens).
 
 ```sh
-# Print the curated Acts 1-4 campaign route & permanent character bonuses (+ Acts 5-6 transition milestones)
+# Print the curated Acts 1-3 campaign route & permanent character bonuses (+ Act 4 & Acts 5-6 milestones)
 python omni-poe2/scripts/live_poe2_hud.py --list-campaign
 
 # Run full Two-Layer Campaign Macro + 60+ Hz Combat (DRY-RUN by default; add --enable-control + F8 to arm)

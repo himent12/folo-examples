@@ -331,29 +331,60 @@ class TestVisionUiScanner(unittest.TestCase):
 
 
 class TestCampaignMacroBrain(unittest.TestCase):
-    def test_respawn_priority_and_clean_click_pulse(self) -> None:
-        clk = _FakeClock()
-        brain = camp.CampaignMacroBrain(step_id="a1_clearfell", scan_hz=10.0, clock=clk)
-        dead_scan = vui.UiFrameScan(death_screen=True, resurrect_pos=(0.50, 0.62))
-        tel = _make_tel(cur_boxes=[{"class_id": 1, "cx": 0.6, "cy": 0.4, "w": 0.08, "h": 0.10, "score": 0.90}])
-        with mock.patch.object(camp, "scan_poe2_ui_frame", return_value=dead_scan):
-            out1 = brain.apply(_base_frame(), tel)
-            assert out1 is not None
-            self.assertEqual(out1["macro"]["state"], "RESPAWN")
-            self.assertEqual(out1["control"]["cursor_mode"], "nav_respawn")
-            self.assertTrue(out1["control"]["buttons"]["primary_attack"])
+    def test_respawn_releases_held_combat_inputs_then_pulses_clean_click(self) -> None:
+        for move_style in ("wasd", "click"):
+            clk = _FakeClock()
+            backend = _RecordingBackend()
+            ctrl = DesktopController(ControllerConfig(enable_control=True, move_style=move_style), backend=backend, clock=clk)
+            ctrl.set_armed(True)
+            brain = camp.CampaignMacroBrain(step_id="a1_clearfell", scan_hz=10.0, clock=clk)
 
-            # Still inside 55ms click hold window -> stays True.
-            clk.advance(0.03)
-            out2 = brain.apply(_base_frame(), tel)
-            assert out2 is not None
-            self.assertTrue(out2["control"]["buttons"]["primary_attack"])
+            # Active combat holding LMB + dodge_roll.
+            combat_tel = _make_tel(
+                cur_boxes=[{"class_id": 1, "cx": 0.6, "cy": 0.4, "w": 0.08, "h": 0.10, "score": 0.90}],
+            )
+            combat_tel["control"]["buttons"]["dodge_roll"] = True
+            with mock.patch.object(camp, "scan_poe2_ui_frame", return_value=vui.UiFrameScan()):
+                ctrl.apply(brain.apply(_base_frame(), combat_tel))
+            self.assertIn("LMB", ctrl._held_mouse)
+            self.assertTrue(len(ctrl._held_keys) > 0)
+            backend.mouse.clear()
+            backend.keys.clear()
 
-            # Past 55ms hold, inside 1.5s cooldown -> releases LMB cleanly.
-            clk.advance(0.04)
-            out3 = brain.apply(_base_frame(), tel)
-            assert out3 is not None
-            self.assertFalse(out3["control"]["buttons"]["primary_attack"])
+            # Death screen arrives: tick 1 releases ALL held combat keys & LMB cleanly (`pause_inputs=True`),
+            # tick 2 moves cursor to Resurrect and sends a brand-new LMB down edge, tick 3 stays held (<55ms),
+            # tick 4 releases LMB during cooldown!
+            dead_scan = vui.UiFrameScan(death_screen=True, resurrect_pos=(0.50, 0.62))
+            with mock.patch.object(camp, "scan_poe2_ui_frame", return_value=dead_scan):
+                clk.advance(0.15)
+                out1 = brain.apply(_base_frame(), combat_tel)
+                assert out1 is not None
+                self.assertEqual(out1["macro"]["state"], "RESPAWN")
+                self.assertTrue(out1["control"].get("pause_inputs"))
+                ctrl.apply(out1)
+                self.assertEqual(len(ctrl._held_mouse), 0)
+                self.assertEqual(len(ctrl._held_keys), 0)
+
+                clk.advance(0.02)
+                out2 = brain.apply(_base_frame(), combat_tel)
+                assert out2 is not None
+                self.assertTrue(out2["control"]["buttons"]["primary_attack"])
+                ctrl.apply(out2)
+
+                clk.advance(0.03)
+                out3 = brain.apply(_base_frame(), combat_tel)
+                assert out3 is not None
+                self.assertTrue(out3["control"]["buttons"]["primary_attack"])
+                ctrl.apply(out3)
+
+                clk.advance(0.04)
+                out4 = brain.apply(_base_frame(), combat_tel)
+                assert out4 is not None
+                self.assertFalse(out4["control"]["buttons"]["primary_attack"])
+                ctrl.apply(out4)
+
+            self.assertEqual(backend.mouse, [("LMB", False), ("LMB", True), ("LMB", False)])
+            ctrl.close()
 
     def test_menu_and_dialog_pause_controller_and_leave_os_mouse_untouched(self) -> None:
         clk = _FakeClock()
@@ -615,15 +646,50 @@ class TestCampaignMacroBrain(unittest.TestCase):
             self.assertEqual(brain.current_step.id, "a1_clearfell")
             self.assertEqual(camp.load_campaign_progress(sp)["step_id"], "a1_clearfell")
 
-            # Porting back to town via OCR switches runtime to town WITHOUT overwriting forward saved progress!
+            # Porting back to town via OCR, then leaving town into an earlier zone (Grelwood < Ogham Manor),
+            # must preserve the saved forward high-water milestone on disk!
+            brain_hw = camp.CampaignMacroBrain(step_id="a1_ogham_manor", state_path=sp, enable_ocr=True, scan_hz=10.0, clock=clk)
+            brain_hw.persist_progress(*brain_hw._next_save_snapshot_locked("a1_ogham_manor"))
             town_ocr = vui.UiFrameScan(zone_ocr="Clearfell Encampment")
             with mock.patch.object(camp, "scan_poe2_ui_frame", return_value=town_ocr):
                 clk.advance(0.2)
-                brain.apply(_base_frame(), _make_tel())
+                brain_hw.apply(_base_frame(), _make_tel())
                 clk.advance(0.2)
-                brain.apply(_base_frame(), _make_tel())
-            self.assertEqual(brain.current_step.id, "a1_town")
-            self.assertEqual(camp.load_campaign_progress(sp)["step_id"], "a1_clearfell")
+                brain_hw.apply(_base_frame(), _make_tel())
+            self.assertEqual(brain_hw.current_step.id, "a1_town")
+            self.assertEqual(camp.load_campaign_progress(sp)["step_id"], "a1_ogham_manor")
+
+            grel_ocr = vui.UiFrameScan(zone_ocr="The Grelwood")
+            with mock.patch.object(camp, "scan_poe2_ui_frame", return_value=grel_ocr):
+                clk.advance(0.2)
+                brain_hw.apply(_base_frame(), _make_tel())
+                clk.advance(0.2)
+                brain_hw.apply(_base_frame(), _make_tel())
+            self.assertEqual(brain_hw.current_step.id, "a1_grelwood")
+            self.assertEqual(camp.load_campaign_progress(sp)["step_id"], "a1_ogham_manor")
+
+            # Delayed older OCR save snapshot cannot overwrite a newer manual step on disk!
+            old_snap = brain_hw._next_save_snapshot_locked("a1_clearfell")
+            brain_hw.advance_step()  # moves to a1_red_vale with higher seq and persists it
+            self.assertEqual(camp.load_campaign_progress(sp)["step_id"], "a1_red_vale")
+            brain_hw.persist_progress(*old_snap)
+            self.assertEqual(camp.load_campaign_progress(sp)["step_id"], "a1_red_vale")
+
+            # Opening a menu clears any pending 1-hit OCR debounce so 1 post-menu hit does not advance.
+            brain_m = camp.CampaignMacroBrain(step_id="a1_riverbank", enable_ocr=True, scan_hz=10.0, clock=clk)
+            with mock.patch.object(camp, "scan_poe2_ui_frame", return_value=vui.UiFrameScan(zone_ocr="Clearfell")):
+                clk.advance(0.2)
+                brain_m.apply(_base_frame(), _make_tel())
+            self.assertEqual(brain_m._ocr_cand_hits, 1)
+            inv = _base_frame()
+            inv[int(180 * 0.16):int(180 * 0.80), int(320 * 0.56):int(320 * 0.98)] = (26, 28, 32)
+            clk.advance(0.02)
+            brain_m.apply(inv, _make_tel())
+            self.assertEqual(brain_m._ocr_cand_hits, 0)
+            with mock.patch.object(camp, "scan_poe2_ui_frame", return_value=vui.UiFrameScan(zone_ocr="Clearfell")):
+                clk.advance(0.2)
+                brain_m.apply(_base_frame(), _make_tel())
+            self.assertEqual(brain_m.current_step.id, "a1_riverbank")
 
             # Toggle off & back on during prepare_scan discards stale scan via _scan_gen!
             def _toggle_during_scan(*_a, **_kw):
@@ -669,6 +735,11 @@ class TestCampaignHudIntegration(unittest.TestCase):
                 hud_mod.validate_cli_args(
                     ap, ap.parse_args(["--video", str(clip), "--campaign", "--campaign-state", str(clip)]),
                 )
+            # Implicit live default state path must also be protected from --record collision.
+            with self.assertRaises(SystemExit):
+                hud_mod.validate_cli_args(
+                    ap, ap.parse_args(["--campaign", "--record", str(camp.DEFAULT_STATE_PATH)]),
+                )
 
     def test_renderer_handles_macro_pill_nav_cursor_and_malformed_macro_payload(self) -> None:
         hud = HudRenderer({"model_arch": "folo-omni", "model_params": 6_400_000, "precision": "FP16", "resolution": [320, 192]})
@@ -692,6 +763,74 @@ class TestCampaignHudIntegration(unittest.TestCase):
         bad_tel["macro"] = {"state": 12345}
         canvas2 = hud.render(frame, bad_tel, None, live_hz=60.0)
         self.assertEqual(canvas2.size, (1280, 720))
+
+    def test_fast_control_loop_async_ocr_never_blocks_menu_release(self) -> None:
+        ocr_entered = threading.Event()
+        ocr_release = threading.Event()
+        inv_arr = _base_frame()
+        inv_arr[int(180 * 0.16):int(180 * 0.80), int(320 * 0.56):int(320 * 0.98)] = (26, 28, 32)
+        state = {"menu": False}
+
+        class _SwitchSource:
+            status_note = "ok"
+            target_hwnd = 1234
+
+            def read_frame(self):
+                return Image.fromarray(inv_arr if state["menu"] else _base_frame())
+
+            def close(self) -> None:
+                pass
+
+        class _FastClient:
+            ready = {"model_arch": "folo-omni", "model_params": 6_400_000}
+
+            def infer(self, _fr, **_kw):
+                return _make_tel(cur_boxes=[], risk=0.01), None
+
+            def reset(self) -> None:
+                pass
+
+            def shutdown_rpc(self) -> None:
+                pass
+
+        def _blocked_ocr(_rgb):
+            ocr_entered.set()
+            ocr_release.wait(timeout=2.0)
+            return "Clearfell"
+
+        backend = _RecordingBackend()
+        ctrl = DesktopController(ControllerConfig(enable_control=True), backend=backend)
+        ctrl.set_armed(True)
+        macro = camp.CampaignMacroBrain(step_id="a1_riverbank", enable_ocr=True, scan_hz=20.0)
+        with mock.patch.object(camp, "read_zone_header_ocr", side_effect=_blocked_ocr):
+            loop = hud_mod.FastControlLoop(
+                _SwitchSource,
+                _FastClient(),
+                ctrl,
+                model_hz=60.0,
+                mode="hybrid",
+                horizon=2,
+                sample_steps=2,
+                want_imagined_rgb=False,
+                macro=macro,
+            )
+            try:
+                # Wait until async OCR thread is actively blocked inside Tesseract.
+                self.assertTrue(ocr_entered.wait(timeout=2.0))
+                # Open inventory menu while OCR is still blocked -> MUST release inputs immediately!
+                state["menu"] = True
+                t0 = time.monotonic()
+                released = False
+                while time.monotonic() - t0 < 0.5:
+                    _, tel, *_ = loop.snapshot()
+                    if isinstance(tel, dict) and (tel.get("macro") or {}).get("state") == "MENU" and len(ctrl._held_keys) == 0:
+                        released = True
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(released, "Menu release must not block on in-flight OCR")
+            finally:
+                ocr_release.set()
+                loop.stop()
 
     def test_fast_control_loop_pause_discards_pre_pause_ocr_progress(self) -> None:
         started = threading.Event()

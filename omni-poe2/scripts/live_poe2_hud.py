@@ -220,8 +220,10 @@ class FastControlLoop:
                 self._horizon = horizon
             if paused is not None:
                 if paused and not self._paused:
-                    # Invalidate any in-flight pre-pause RPC so a fast pause+resume cannot dispatch stale inputs.
+                    # Invalidate any in-flight pre-pause RPC and reset transient macro timers/OCR debounce.
                     self._reset_gen += 1
+                    if self._macro is not None:
+                        self._macro.reset_runtime()
                     self._controller.release_all()
                 self._paused = paused
             if want_imag is not None:
@@ -249,7 +251,7 @@ class FastControlLoop:
             return on
 
     def advance_macro_step(self) -> None:
-        snap: tuple[str, list[str]] | None = None
+        snap: tuple[int, str, list[str]] | None = None
         with self._lock:
             if self._macro is not None:
                 self._macro.advance_step(persist=False)
@@ -260,7 +262,7 @@ class FastControlLoop:
             self._macro.persist_progress(*snap)
 
     def prev_macro_step(self) -> None:
-        snap: tuple[str, list[str]] | None = None
+        snap: tuple[int, str, list[str]] | None = None
         with self._lock:
             if self._macro is not None:
                 self._macro.prev_step(persist=False)
@@ -408,10 +410,10 @@ class FastControlLoop:
                     pending_scan = None
                     if self._macro is not None and isinstance(tel, dict):
                         det_boxes = tel.get("cur_boxes") if isinstance(tel.get("cur_boxes"), list) else None
-                        pending_scan = self._macro.prepare_scan(fr_rgb, det_boxes=det_boxes)
+                        pending_scan = self._macro.prepare_scan(fr_rgb, det_boxes=det_boxes, async_ocr=True)
                     dt = max(1e-4, time.perf_counter() - t0)
                     ema_dt = dt if ema_dt <= 0.0 else (0.80 * ema_dt + 0.20 * dt)
-                    progress_to_save: tuple[str, list[str]] | None = None
+                    progress_to_save: tuple[int, str, list[str]] | None = None
                     with self._lock:
                         stale = (job_gen != self._reset_gen) or self._reset_req or self._stop or self._paused
                         if not stale:
@@ -856,8 +858,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ("--campaign", dict(action="store_true", help="Enable two-layer Campaign Macro-Brain (navigation, loot, unstuck, respawn, Acts 1-6)")),
         ("--act", dict(type=int, default=None, help="Start/jump Campaign Macro-Brain to Act 1..6 (implies --campaign)")),
         ("--campaign-step", dict(default=None, help="Start/jump Campaign Macro-Brain to a specific step id (implies --campaign)")),
-        ("--campaign-state", dict(type=Path, default=None, help="Path to persist campaign progress JSON")),
-        ("--campaign-ocr", dict(action="store_true", help="Enable optional pytesseract zone-header OCR auto-advance")),
+        ("--campaign-state", dict(type=Path, default=None, help="Path to persist campaign progress JSON (implies --campaign)")),
+        ("--campaign-ocr", dict(action="store_true", help="Enable optional non-blocking pytesseract zone-header OCR auto-advance (implies --campaign)")),
         ("--list-campaign", dict(action="store_true", help="List the curated PoE2 Acts 1-6 campaign route and permanent rewards, then exit")),
     ):
         ap.add_argument(flag, **kw)
@@ -922,10 +924,11 @@ def validate_cli_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> 
         ap.error(f"--headless-out cannot refer to the same file as --video: {args.headless_out}")
     if args.video is not None and args.record is not None and paths_refer_to_same_file(args.video, args.record):
         ap.error(f"--record cannot refer to the same file as --video: {args.record}")
-    if c_state is not None:
+    eff_state = c_state if c_state is not None else (DEFAULT_STATE_PATH if (has_campaign and args.video is None) else None)
+    if eff_state is not None:
         for flag_name, other in (("--video", args.video), ("--headless-out", args.headless_out), ("--record", args.record)):
-            if other is not None and paths_refer_to_same_file(c_state, other):
-                ap.error(f"--campaign-state cannot refer to the same file as {flag_name}: {c_state}")
+            if other is not None and paths_refer_to_same_file(eff_state, other):
+                ap.error(f"campaign state path cannot refer to the same file as {flag_name}: {eff_state}")
     if args.region is not None:
         try:
             parse_region_arg(args.region)
