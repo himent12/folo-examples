@@ -489,7 +489,8 @@ and **F9** or **Esc** releases controls. Keep the game in the foreground.
   connected floor in all eight directions. The planner carries its destination across map scrolls,
   uses rock texture to close gaps hidden by the pin and checks single-file openings before stopping.
   A distinct cyan arc biases connected paths toward the unexplored edge, even after rearming.
-  It penalizes recent ground and checks diagonal corners.
+  It penalizes recent ground and checks diagonal corners. A distant model box behind the route
+  cannot reverse exploration by itself. Nearby threats, enemy outlines and life bars still take priority.
   A missing pin or unusable path shows `MAP WAIT` and releases movement. The map gives a local route.
   Reaching a quest or finishing the zone still depends on exploration.
 - **Scheduling** in `live_poe2_loop.py` keeps live capture and input separate from the model worker

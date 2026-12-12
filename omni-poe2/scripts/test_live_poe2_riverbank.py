@@ -180,6 +180,22 @@ class StarterMonkTests(unittest.TestCase):
             self.assertTrue(out["control"]["buttons"]["move_s"])
             self.clock.advance(0.13)
 
+    def test_distant_rear_box_cannot_reverse_exploration_or_hold_it_on_reacquire(self) -> None:
+        route = MapRoute((1.0, 0.0), None, np.zeros((1, 1)), (), None, (9,) * 8)
+
+        def command(x, source="FOLO", seen=1.0):
+            target = Target((x, 0.46), source, 0.75)
+            enc = Encounter(1.0, np.zeros((1, 1)), (), target, seen, 1.78)
+            return melee_command(enc, 1.0, (0.5, 0.46), route)
+
+        self.assertIsNone(command(0.25))
+        self.assertIsNone(command(0.25, seen=0.88))
+        self.assertGreater(command(0.75)[1], 0)
+        self.assertLess(command(0.39)[1], 0)
+        self.assertTrue(command(0.45)[3])
+        for source in ("target outline", "health bar"):
+            self.assertLess(command(0.25, source)[1], 0)
+
     def test_approach_then_attack_despite_zero_model_boxes_and_wrong_roll(self) -> None:
         tel = _make_tel(control={"buttons": {"dodge_roll": True}})
         far = self.brain.apply(with_bar(640, 436), tel)

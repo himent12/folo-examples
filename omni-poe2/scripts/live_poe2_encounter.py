@@ -250,6 +250,13 @@ def melee_command(encounter: Encounter | None, now: float, hero: Vec,
         return None
     if distance <= (0.163 if striking else 0.145):
         return t, 0.0, 0.0, True
+    # A single model box can land on shoreline clutter. Avoid turning over 120°
+    # away from the route for a distant box, including its short tracked tail.
+    # Still respond to nearby enemies and to bars or outlines in any direction.
+    if t.source == "FOLO" and distance > 0.25 and route and route.heading:
+        hx, hy = route.heading
+        if dx * hx + dy * hy < -0.5 * distance:
+            return None
     if encounter.seen < encounter.time:
         return t, 0.0, 0.0, False
     if route and clearance_in(route, (dx, dy)) < 2:
