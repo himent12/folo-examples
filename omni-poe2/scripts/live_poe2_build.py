@@ -65,6 +65,8 @@ class ParsedPoe2Item:
     energy_shield: float = 0.0
     block_chance_pct: float = 0.0
     stats: dict[str, float] = field(default_factory=dict)
+    required_level: int = 1
+    unidentified: bool = False
 
 
 @dataclass(frozen=True)
@@ -169,8 +171,11 @@ def parse_poe2_item_text(raw: str) -> ParsedPoe2Item:
             name = header_lines[0]
             base_type = header_lines[-1] if len(header_lines) > 1 else header_lines[0]
 
+    # Match character requirements separately from "Item Level".
+    level_match = re.search(r"(?im)^(?:requires?(?:ments)?\s*:?\s*)?level\s*:?\s*(\d{1,3})\b",text)
     phys_avg = ele_avg = chaos_avg = aps = crit_pct = 0.0
     armour = evasion = energy_shield = block_pct = 0.0
+    elemental_parts = 0.0
     stats: dict[str, float] = {}
 
     for sec in sections[1:]:
@@ -180,6 +185,8 @@ def parse_poe2_item_text(raw: str) -> ParsedPoe2Item:
                 phys_avg = _avg_ranges(ln)
             elif low.startswith("elemental damage:"):
                 ele_avg = _avg_ranges(ln)
+            elif low.startswith(("lightning damage:", "cold damage:", "fire damage:")):
+                elemental_parts += _avg_ranges(ln)
             elif low.startswith("chaos damage:"):
                 chaos_avg = _avg_ranges(ln)
             elif low.startswith("attacks per second:"):
@@ -200,7 +207,7 @@ def parse_poe2_item_text(raw: str) -> ParsedPoe2Item:
                 _parse_mod_line(low, stats)
 
     pdps = phys_avg * aps if aps > 0.0 else 0.0
-    edps = ele_avg * aps if aps > 0.0 else 0.0
+    edps = (ele_avg or elemental_parts) * aps if aps > 0.0 else 0.0
     cdps = chaos_avg * aps if aps > 0.0 else 0.0
     total_dps = pdps + edps + cdps
 
@@ -233,6 +240,8 @@ def parse_poe2_item_text(raw: str) -> ParsedPoe2Item:
         energy_shield=energy_shield,
         block_chance_pct=block_pct,
         stats=stats,
+        required_level=int(level_match.group(1)) if level_match else 1,
+        unidentified=any(ln.casefold() == "unidentified" for sec in sections for ln in sec),
     )
 
 
@@ -344,10 +353,85 @@ def _format_stat_highlight(key: str, val: float) -> str:
     return labels.get(key, f"{key}:{val:.0f}")
 
 
-def score_item_for_build(raw_or_item: str | ParsedPoe2Item, build: dict[str, Any]) -> ItemEvaluation:
+
+def _starter_staff_score(
+    item: ParsedPoe2Item, build: dict[str, Any], level: int, equipped: ParsedPoe2Item | None
+) -> ItemEvaluation:
+    """Compare displayed DPS to the player's item or a named plain base. Never assert equippability."""
+    cfg = build["starter"]
+    bases = cfg["bases"]
+    base = max((b for b in bases if b["level"] <= level), key=lambda b: b["level"])
+    required = max(item.required_level, next((b["level"] for b in bases
+                   if item.base_type.casefold().endswith(b["name"].casefold())), 1))
+    matching = _canonical_item_class(item.item_class) == "quarterstaff"
+    def result(tier: str, verdict: str, notes: list[str], score: float = 0.) -> ItemEvaluation:
+        summary = " · ".join([verdict, item.name, *notes])
+        return ItemEvaluation(build["id"], cfg["name"], item, score, tier, verdict,
+                              matching, notes, [], summary)
+
+    if not matching:
+        return result("-", "OFF BUILD", ["Strike and Thunder need a quarterstaff"])
+    if item.unidentified:
+        return result("-", "CHECK ROLLS", ["Unidentified item"])
+    if required > level:
+        return result("-", "SAVE FOR LATER", [f"Requires level {required}"])
+    comparing = equipped is not None
+    if not comparing:
+        equipped = ParsedPoe2Item(
+            item_class="Quarterstaves", name=base["name"], pdps=base["dps"], aps=base["aps"],
+            crit_chance_pct=base["crit"], required_level=base["level"],
+        )
+        ref_name = "plain " + base["name"]
+    else:
+        ref_name = "equipped " + equipped.name
+    if _canonical_item_class(equipped.item_class) != "quarterstaff" or equipped.unidentified:
+        return result("-", "CHECK REFERENCE", ["Use an identified equipped quarterstaff"])
+
+    def features(staff: ParsedPoe2Item) -> dict[str, float]:
+        # The tooltip has already applied local attack speed and damage modifiers.
+        return {
+            "physical": staff.pdps / base["dps"],
+            "elemental": staff.edps / base["dps"],
+            "chaos": staff.cdps / base["dps"],
+            "crit": staff.crit_chance_pct / 100.0,
+            "speed": staff.aps / base["aps"],
+            "melee": min(staff.stats.get("plus_melee_skills", 0.0), 1.0),
+        }
+
+    candidate, reference = features(item), features(equipped)
+    for row in (candidate, reference):
+        if (not all(math.isfinite(n) and 0 <= n <= 20 for n in row.values())
+                or not row["speed"] or not (row["physical"] + row["elemental"] + row["chaos"])):
+            return result("-", "CHECK TOOLTIP", ["Need weapon damage and attacks per second"])
+    gap = sum(w * (candidate[k] - reference[k]) for k, w in cfg["weights"].items())
+    # The sigmoid is a relative preference score, not a win probability.
+    score = 100.0 / (1.0 + math.exp(-gap))
+    if score >= 60.0:
+        tier, verdict = "A", "UPGRADE CANDIDATE" if comparing else "ABOVE BASE"
+    elif score >= 40.0:
+        tier, verdict = "B", "SIDEGRADE" if comparing else "NEAR BASE"
+    else:
+        tier, verdict = "C", "KEEP EQUIPPED" if comparing else "BELOW BASE"
+    def dps(x: ParsedPoe2Item) -> float:
+        return x.pdps + x.edps + x.cdps
+    return result(tier, verdict, [
+        f"{dps(item):.1f} vs {dps(equipped):.1f} DPS ({ref_name})",
+        f"{item.aps:g}/s", "Check attributes and special modifiers",
+    ], score)
+
+
+def score_item_for_build(raw_or_item: str | ParsedPoe2Item, build: dict[str, Any], *,
+                         level: int = 45, equipped: str | ParsedPoe2Item | None = None) -> ItemEvaluation:
     """Score a PoE2 item against `build`'s weapon or armor stat-weight profile (`0..100`)."""
     item = parse_poe2_item_text(raw_or_item) if isinstance(raw_or_item, str) else raw_or_item
     is_wep = _is_weapon_or_offhand(item.item_class)
+    starter = build.get("starter") or {}
+    starter_mode = 1 <= level <= starter.get("max_level", 0)
+    if starter_mode and is_wep:
+        reference = parse_poe2_item_text(equipped) if isinstance(equipped, str) else equipped
+        return _starter_staff_score(item, build, level, reference)
+    if equipped is not None:
+        raise ValueError("equipped comparison needs a starter Monk quarterstaff")
     pref_weps = {_canonical_item_class(str(w)) for w in (build.get("preferred_weapons") or [])}
     canon_cls = _canonical_item_class(item.item_class)
     weapon_match = (not is_wep) or (canon_cls in pref_weps)
@@ -373,7 +457,16 @@ def score_item_for_build(raw_or_item: str | ParsedPoe2Item, build: dict[str, Any
     norm_score = max(0.0, min(100.0, (raw_points / 130.0) * 100.0))
     if is_wep and not weapon_match:
         norm_score *= 0.25
-    if norm_score >= 78.0 and weapon_match:
+    if starter_mode:
+        # A low-level life or resistance roll can be useful even though it
+        # cannot reach the endgame thresholds. Do not recommend a sale.
+        if item.required_level > level:
+            tier, verdict = "-", "SAVE FOR LATER"
+        elif not item.unidentified and any(item.stats.get(k, 0) > 0 for k in ("max_life", "total_ele_res", "move_speed_pct")):
+            tier, verdict = "B", "COMPARE DEFENCES"
+        else:
+            tier, verdict = "-", "INSPECT"
+    elif norm_score >= 78.0 and weapon_match:
         tier, verdict = "S", "UPGRADE"
     elif norm_score >= 58.0 and weapon_match:
         tier, verdict = "A", "STRONG KEEP"
@@ -388,6 +481,9 @@ def score_item_for_build(raw_or_item: str | ParsedPoe2Item, build: dict[str, Any
     highlights = [_format_stat_highlight(k, v) for _, k, v in contribs[:4]]
     top_str = " · ".join(highlights[:3]) if highlights else ("wrong weapon base" if not weapon_match else "no priority mods")
     summary = f"{tier}-TIER ({norm_score:.0f}/100) {verdict} · {item.name} · {top_str}"
+    if starter_mode:
+        missing = []
+        summary = f"{verdict} · {item.name} · {top_str}"
 
     return ItemEvaluation(
         build_id=str(build.get("id", "custom")),

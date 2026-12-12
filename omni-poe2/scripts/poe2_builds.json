@@ -272,7 +272,21 @@
       "tier": "A-Tier Melee",
       "playstyle": "melee_strike",
       "summary": "Fast quarterstaff shatter/shock melee striker with freeze safety and EV/ES Ghost Dance.",
-      "preferred_weapons": ["Quarterstaff", "Dagger"],
+      "preferred_weapons": ["Quarterstaff"],
+      "starter": {
+        "name": "Quarterstaff Monk",
+        "max_level": 19,
+        "bases": [
+          {"level": 1, "name": "Wrapped Quarterstaff", "dps": 13.3, "aps": 1.4, "crit": 10},
+          {"level": 4, "name": "Long Quarterstaff", "dps": 16.875, "aps": 1.35, "crit": 10},
+          {"level": 11, "name": "Gothic Quarterstaff", "dps": 27.3, "aps": 1.3, "crit": 13}
+        ],
+        "weights": {"physical": 6.117108, "elemental": 5.619469, "chaos": 6.221621, "crit": 6.786689, "speed": 1.593385, "melee": 0.313813},
+        "skill_links": [
+          {"slot": "primary_attack", "bind": "LMB", "gem": "Quarterstaff Strike", "supports": ["Rapid Attacks I"]},
+          {"slot": "secondary_skill", "bind": "RMB", "gem": "Falling Thunder", "supports": []}
+        ]
+      },
       "weapon_stat_weights": {
         "pdps": 0.20,
         "edps": 0.19,
@@ -312,6 +326,11 @@
         }
       ],
       "passive_tree_checkpoints": [
+        {"max_level": 1, "focus": "Strike with the staff. Add Falling Thunder from the first gem."},
+        {"max_level": 3, "focus": "Attack Damage toward Flow Like Water. Keep the quarterstaff."},
+        {"max_level": 5, "focus": "Path toward Flow Like Water. Compare Long Quarterstaff rolls."},
+        {"max_level": 10, "focus": "Skill Speed and Life on Kill. Tempest Bell needs four Combo."},
+        {"max_level": 19, "focus": "Compare Gothic Quarterstaff rolls. Check life and resistances."},
         {"max_level": 20, "focus": "Quarterstaff Attack Speed + Cold/Lightning Attack clusters"},
         {"max_level": 40, "focus": "Freeze Buildup + Power Charge Generation + EV/ES Mastery"},
         {"max_level": 65, "focus": "Ghost Dance / Grim Feast + High Crit Chance on Quarterstaves"},
