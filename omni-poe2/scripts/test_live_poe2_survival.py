@@ -63,6 +63,40 @@ class SurvivalTests(unittest.TestCase):
         self.assertIsNone(life_flask_fill(covered))
         self.assertIsNone(life_flask_fill(covered[:, :, 0]))
 
+    def test_burst_during_controller_cooldown_preserves_next_dose(self):
+        for cooldown in (0.9, 1.2):
+            with self.subTest(cooldown=cooldown):
+                self._assert_burst_retry(cooldown)
+
+    def _assert_burst_retry(self, cooldown):
+        from live_poe2_control import ControllerConfig, DesktopController
+        from test_live_poe2_control_and_build import DummyInputBackend
+
+        clock = _FakeClock()
+        brain = CampaignMacroBrain(step_id="a1_riverbank", starter_monk=True, clock=clock)
+        cfg = ControllerConfig(enable_control=True, flask_cooldown_s=cooldown)
+        backend = DummyInputBackend()
+        controller = DesktopController(cfg, backend=backend, clock=clock)
+        self.addCleanup(controller.close)
+        controller.set_armed(True)
+
+        def use(elapsed, hp):
+            clock.t = 100.0 + elapsed
+            pending = brain.prepare_scan(bottles(41))
+            tel, _ = brain.commit_scan_and_decide(
+                pending, _make_tel(hp_pct=hp), flask_ready=controller.flask_ready
+            )
+            controller.apply(tel)
+            return tel["control"]["buttons"]["life_flask"]
+
+        self.assertTrue(use(0, 0.60))
+        self.assertFalse(use(0.30, 0.44))
+        self.assertFalse(use(0.60, 0.28))
+        self.assertFalse(use(cooldown - 0.01, 0.28))
+        self.assertTrue(use(cooldown + 0.01, 0.28))
+        self.assertFalse(use(2 * cooldown + 0.05, 0.28))
+        self.assertEqual(backend.events.count(("key", ("1", True))), 2)
+
     def test_flask_not_spent_twice_and_empty_bottle_stops_new_fights(self):
         clock = _FakeClock()
         brain = CampaignMacroBrain(step_id="a1_riverbank", starter_monk=True, clock=clock)

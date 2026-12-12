@@ -316,6 +316,60 @@ class AreaTransitionTests(unittest.TestCase):
             f[638 + j, 1044 - j : 1047 - j] = 43
         self.assertEqual(scan_zone(f).zone, "combat")
 
+    def test_confirmed_town_can_commit_ocr_without_resuming_inputs(self):
+        for background in (False, True):
+            with self.subTest(background=background):
+                self._assert_town_ocr(background)
+
+    def _assert_town_ocr(self, background):
+        from unittest.mock import patch
+
+        import live_poe2_campaign as camp
+        from test_live_poe2_campaign import _FakeClock, _make_tel
+
+        town = _make_mk_frame(zone="town", overlay=False)
+        town[600:680, 1150:1225] = (24, 40, 172)
+        clock = _FakeClock()
+        brain = camp.CampaignMacroBrain(
+            step_id="a1_riverbank", enable_ocr=True, starter_monk=True, clock=clock, scan_hz=10
+        )
+        old_gen = brain._scan_gen
+
+        def tick(frame, header):
+            clock.advance(0.2)
+            with (
+                patch.object(
+                    camp,
+                    "scan_poe2_ui_frame",
+                    return_value=camp.UiFrameScan(zone_ocr=None if background else header),
+                ),
+                patch.object(brain, "_maybe_start_async_ocr"),
+            ):
+                pending = brain.prepare_scan(frame, async_ocr=background)
+            if background:
+                brain._ocr_pending = (brain._scan_gen, header)
+            out, save = brain.commit_scan_and_decide(pending, _make_tel())
+            self.assertTrue(out["control"]["pause_inputs"], out["macro"])
+            self.assertFalse(any(out["control"]["buttons"].values()))
+            self.assertIsNone(brain._map_memory)
+            return save
+
+        for frame in [_make_loading_frame()] * 3 + [town] * 2:
+            self.assertIsNone(tick(frame, "Clearfell Encampment"))
+            self.assertEqual(brain._ocr_cand_hits, 0)
+        self.assertGreater(brain._scan_gen, old_gen)
+        for _ in range(2):
+            self.assertIsNone(tick(town, "Clearfell"))
+        self.assertEqual(brain.current_step.id, "a1_riverbank")
+        self.assertIsNone(tick(town, "Clearfell Encampment"))
+        if background:
+            brain._ocr_pending = (old_gen, "Clearfell Encampment")
+            self.assertIsNone(brain.commit_scan_and_decide(None, _make_tel())[1])
+        saved = tick(town, "Clearfell Encampment")
+        self.assertEqual(saved[1:], ("a1_town", ["a1_riverbank"]))
+        self.assertEqual(brain.current_step.id, "a1_town")
+        self.assertIsNone(tick(town, "Clearfell Encampment"))
+
     def test_pending_transition_blocks_old_route_and_held_buttons(self):
         from live_poe2_campaign import CampaignMacroBrain
         from test_live_poe2_campaign import _FakeClock, _make_tel

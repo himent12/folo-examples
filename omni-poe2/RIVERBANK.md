@@ -39,6 +39,11 @@ The expected bindings are WASD, basic attack on the left mouse button and life f
 on **1**. The optional Falling Thunder action expects that skill on the right mouse
 button and checks its icon. The controller does not spend passive points.
 
+Window control uses the original capture time for the input deadline, including time
+spent in inference. With the default 150 ms budget, a result arriving after 140 ms
+has only 10 ms left. Held inputs and glides share that deadline. A missed flask
+request during cooldown can be retried when the controller is ready.
+
 ## What to look for
 
 | HUD state | Controller behavior |
@@ -58,6 +63,11 @@ dark overlay can also cause missed cues. The Miller's crimson warning is useful 
 heavy attacks. Ordinary swings can arrive without it. A visible dry bottle only says
 that there is no usable dose. It does not reveal the exact remaining charge count.
 
+With `--campaign-ocr`, the campaign tracker waits for two matching area readings.
+The HUD can read the area in a confirmed town while input stays paused. A loading
+screen, death or interrupted confirmation clears pending readings. Keep the area
+text visible. The starter route stops in town.
+
 ## Return along a route
 
 Record a continuous walk showing the corner map. Trim out loading, menus and cuts.
@@ -69,7 +79,9 @@ python omni-poe2/scripts/build_poe2_trail.py walk.mp4 coast.npz --start 1 --end 
 
 Pass `--follow-trail coast.npz` with the Riverbank step, Monk build and WASD options
 above. Add `--reverse-trail` to walk in reverse. The archive stores map positions and
-wall masks. The controller localizes against current map geometry, so a new instance
+wall masks. Use the same map layout for recording and playback. Both the inset and
+corner layouts can localize against the trail. The inset has no terrain layer for
+additional crossing checks. The controller uses current map geometry, so a new instance
 may require a new recording. Combat and immediate survival take priority over travel.
 Guided travel skips world-label interactions. End the guided session before asking
 the controller to approach a chest or the encampment gate.
@@ -118,8 +130,9 @@ early stopping.
 The resulting `out/encounter_q/1.folo` is loaded with `--encounter-q 1`. Train members
 2 and 3 with the corresponding `--member` flags to average three independent
 initializations (`--encounter-q 3`). The default seeds are 295, 519 and 853. An
-existing member is protected against accidental replacement. Use a new output
-directory for another experiment. Encounter scoring requires an actor-critic and a
+existing member is protected even if two runs finish together. The trainer publishes
+a complete checkpoint with a hard link in the output directory. Use a filesystem
+that supports hard links and a new output directory for another experiment. Encounter scoring requires an actor-critic and a
 reflex, hybrid or fast session. There is no online training during play.
 
 ## Compare starter Monk equipment

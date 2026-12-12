@@ -7,9 +7,13 @@ import time
 from typing import Any
 
 import numpy as np
+from live_poe2_capture import (
+    HUD_H,
+    HUD_W,
+    enable_dpi_awareness,
+    find_window_client_rect_with_hwnd,
+)
 from PIL import Image
-
-from live_poe2_capture import HUD_H, HUD_W, enable_dpi_awareness, find_window_client_rect_with_hwnd
 
 
 class WindowFrameStream:

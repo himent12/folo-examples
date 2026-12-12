@@ -2,9 +2,9 @@
 //! Keep clips disjoint and use only detector outputs (or the same 14 simulated features) as input.
 use std::{
     collections::HashMap,
-    fs::File,
-    io::{BufRead, BufReader},
-    path::PathBuf,
+    fs::{self, File},
+    io::{self, BufRead, BufReader, Write},
+    path::{Path, PathBuf},
 };
 
 use folo_core::{Tensor, no_grad, rng::Rng};
@@ -13,7 +13,8 @@ use folo_nn::{
     optim::{AdamW, GradAccumulator, Optimizer, StandardGroups},
 };
 use folo_omni::{
-    OmniActorCritic, OmniActorCriticConfig, OmniCriticAgg, OmniRlFeatureMode, save_omni_actor_critic,
+    OmniActorCritic, OmniActorCriticConfig, OmniCriticAgg, OmniRlFeatureMode,
+    write_omni_actor_critic_to_bytes,
 };
 use folo_vision::nms::Detection;
 use folo_world::{SymlogTwoHot, WorldActionConfig};
@@ -229,6 +230,18 @@ fn validate_export(
     )
 }
 
+// A concurrent run may finish after the early existence check. Only link the
+// complete file into place, and never fall back to a replacing rename.
+fn publish_member(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let stage = path.with_extension(format!("{}.part", std::process::id()));
+    let mut file = File::create_new(&stage)?;
+    let written = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    let published = written.and_then(|_| fs::hard_link(&stage, path));
+    let cleanup = fs::remove_file(stage);
+    published.and(cleanup)
+}
+
 /// Fit a numbered encounter critic on CPU. Validation never selects a checkpoint.
 pub fn run(args: &[String]) -> Result<()> {
     validate_known_flags(
@@ -260,7 +273,8 @@ pub fn run(args: &[String]) -> Result<()> {
     let metrics = validate_export(&ac, &folded, &data.val, &mean, &std)?;
     let report = json!({"method":"encounter_q","seed":seed,"member":member,"steps":steps,"train":data.train.len(),"validation":metrics});
     std::fs::create_dir_all(&dir)?;
-    save_omni_actor_critic(&path, &folded, &action_space(), Some(report.clone()))?;
+    let bytes = write_omni_actor_critic_to_bytes(&folded, &action_space(), Some(report.clone()))?;
+    publish_member(&path, &bytes)?;
     println!("{report}");
     Ok(())
 }
@@ -296,6 +310,24 @@ mod tests {
             bad[field] = value;
             assert!(read_scenes(format!("{bad}\n{b}").as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn concurrent_exports_publish_only_one_complete_member() {
+        let td = folo_test_support::TestDir::new("poe2-concurrent-member");
+        let path = td.path().join("1.folo");
+        let a = vec![1; 32768];
+        let b = vec![2; 32768];
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| publish_member(&path, &a));
+            let second = publish_member(&path, &b);
+            let first = writer.join().unwrap();
+            assert_ne!(first.is_ok(), second.is_ok());
+            assert_eq!(fs::read(&path).unwrap(), if first.is_ok() { &a } else { &b }.as_slice());
+        });
+        assert_eq!(fs::read_dir(td.path()).unwrap().count(), 1);
+        assert_eq!(publish_member(&path, b"replacement").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap().len(), 32768);
     }
 
     #[test]

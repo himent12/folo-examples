@@ -145,6 +145,31 @@ class TrailTests(unittest.TestCase):
             self.assertTrue(guide.arrived(finish))
             self.assertIsNone(guide.footsteps(Fix(route.fix.xy, route.fix.index, 0, 1)))
 
+    def test_inset_recording_replays_both_ways_and_rejects_a_different_coast(self):
+        from live_poe2_path import _crop
+
+        def inset(wall):
+            frame, chart = _scene()
+            chart[wall] = _WALL
+            frame = np.roll(frame, -32, axis=1)
+            self.assertTrue(_crop(frame)[1])
+            return frame
+
+        _, walls = coast()
+        route = None
+        recorded = []
+        for w in walls[29:44]:
+            route = plan_route(inset(w), route, (1, 0), None)
+            recorded.append(route)
+        for sign in (1, -1):
+            guide = MapTrail.from_routes(recorded, reverse=sign < 0)
+            replay = plan_route(inset(walls[36]), None, (-sign, 0), None, guide=guide)
+            self.assertIsNotNone(replay.fix)
+            self.assertEqual(replay.heading, (sign, 0))
+            unrelated = plan_route(inset(coast(388)[1][0]), None, (1, 0), None, guide=guide)
+            self.assertIsNone(unrelated.fix)
+            self.assertIsNone(unrelated.heading)
+
     def test_new_map_cannot_supply_a_heading_on_an_old_trail(self):
         points, walls = coast()
         guide = MapTrail(points, walls)

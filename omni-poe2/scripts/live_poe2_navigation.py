@@ -8,13 +8,12 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-from PIL import Image
-
 from live_poe2_capture import estimate_camera_flow
 from live_poe2_encounter import Encounter
 from live_poe2_path import MapRoute, clearance_in, open_detour
 from live_poe2_quest import QuestScan
 from live_poe2_vision_ui import MinimapAnalysis, UiFrameScan
+from PIL import Image
 
 Vec = tuple[float, float]
 
@@ -92,6 +91,7 @@ def make_nav_control(
         ctrl["pause_inputs"] = True
     return ctrl
 
+
 @dataclass(frozen=True)
 class PreparedScan:
     """Pixels and motion evidence committed together only if the scan is still current."""
@@ -106,17 +106,23 @@ class PreparedScan:
     quest: QuestScan | None = None
 
 
-def measure_travel(frame: Image.Image | np.ndarray, previous: PreparedScan | None, now: float) -> tuple[np.ndarray, Vec | None]:
+def measure_travel(
+    frame: Image.Image | np.ndarray, previous: PreparedScan | None, now: float
+) -> tuple[np.ndarray, Vec | None]:
     """Measure signed camera travel between map scans, including slow subpixel movement at high FPS."""
     rgb = np.asarray(frame)
     if rgb.ndim != 3 or rgb.shape[2] < 3 or rgb.shape[0] < 90 or rgb.shape[1] < 160:
         return np.zeros((90, 160), dtype=np.uint8), None
     h, w = rgb.shape[:2]
     # Bound the work for 4K sources. Keep the same sampling grid on consecutive scans.
-    small = rgb[::max(1, h // 360), ::max(1, w // 640), :3]
+    small = rgb[:: max(1, h // 360), :: max(1, w // 640), :3]
     gray = np.asarray(Image.fromarray(small).convert("L").resize((160, 90), Image.Resampling.BILINEAR))
-    if (previous is None or previous.gray is None or gray.shape != previous.gray.shape
-            or not 0.08 <= now - previous.time <= 0.55):
+    if (
+        previous is None
+        or previous.gray is None
+        or gray.shape != previous.gray.shape
+        or not 0.08 <= now - previous.time <= 0.55
+    ):
         return gray, None
     dx, dy, confidence = estimate_camera_flow(previous.gray, gray)
     return gray, (dx, dy) if confidence >= 0.16 else None
@@ -164,14 +170,17 @@ class RouteNavigator:
         """Count each independent map reading once, irrespective of how often the HUD reuses it."""
         if stamp == self._sample_time:
             return self.heading
-        if route is not None and route.heading is not None:
-            # Trust a calibrated route immediately on acquisition or before hitting a wall.
-            if not math.isfinite(self._sample_time) or clearance_in(route, self.heading) < 3:
-                self.heading = route.heading
-                self._sample_time = stamp
-                self._candidate = None
-                self._candidate_votes = 0
-                return self.heading
+        # Trust a calibrated route immediately on acquisition or before hitting a wall.
+        if (
+            route is not None
+            and route.heading is not None
+            and (not math.isfinite(self._sample_time) or clearance_in(route, self.heading) < 3)
+        ):
+            self.heading = route.heading
+            self._sample_time = stamp
+            self._candidate = None
+            self._candidate_votes = 0
+            return self.heading
         if now < self._change_after:
             return self.heading
         self._sample_time = stamp
@@ -190,8 +199,15 @@ class RouteNavigator:
                 self._candidate = target
                 self._candidate_votes = 1
             # Require an extra consistent scan before a sharp reversal when runway ahead is still clear.
-            needed = 3 if (route is not None and _dot(target, self.heading) < -0.2
-                           and clearance_in(route, self.heading) >= 4) else 2
+            needed = (
+                3
+                if (
+                    route is not None
+                    and _dot(target, self.heading) < -0.2
+                    and clearance_in(route, self.heading) >= 4
+                )
+                else 2
+            )
             if self._candidate_votes >= needed:
                 # Choose movement directly. Rotating WASD through intermediate keys walks a semicircle.
                 self.heading = target
@@ -233,7 +249,11 @@ class RouteNavigator:
         route = sample.route if sample else None
         if now < self._detour_end:
             if route is None or clearance_in(route, self._detour) >= 2:
-                return Recovery(self._detour, self.stage, route is None and self.stage == 1 and now < self._detour_end - 0.72)
+                return Recovery(
+                    self._detour,
+                    self.stage,
+                    route is None and self.stage == 1 and now < self._detour_end - 0.72,
+                )
             self._detour_end = now
 
         moving, loop = self._check_motion(sample, now, speed)
@@ -257,9 +277,12 @@ class RouteNavigator:
             self._stall_start = now
         # A registered pin plus several stationary map readings is stronger
         # evidence than a single weak optical-flow estimate on a rainy beach.
-        stationary = (route is not None and len(self._history) >= 5
-                      and now - self._last_motion <= 0.35
-                      and all(math.hypot(*v) < 0.65 for _, v in list(self._history)[-5:]))
+        stationary = (
+            route is not None
+            and len(self._history) >= 5
+            and now - self._last_motion <= 0.35
+            and all(math.hypot(*v) < 0.65 for _, v in list(self._history)[-5:])
+        )
         if not loop and now - self._stall_start < (0.80 if stationary else 1.40):
             return None
 

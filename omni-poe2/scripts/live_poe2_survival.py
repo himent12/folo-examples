@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 from live_poe2_checkpoint import CheckpointRetreat
+from live_poe2_control import ControllerConfig
 from live_poe2_miller import flank
 from live_poe2_path import MapRoute, clearance_in
 from live_poe2_volley import sidestep
@@ -16,6 +17,31 @@ if TYPE_CHECKING:
     from live_poe2_encounter import Encounter
 
 Vec = tuple[float, float]
+
+
+@dataclass
+class FlaskPlan:
+    """Remember life at the last eligible dose, ignoring new losses during its cooldown."""
+
+    last_hp: float = 1.0
+    requested_at: float = -math.inf
+
+    def request(self, hp: float, scene: Encounter | None, now: float, ready: bool | None) -> bool:
+        """Use the dispatcher's actual cooldown in live play and simulate it in offline replays."""
+        if hp >= 0.80:
+            self.last_hp = 1.0
+        if ready is None:
+            ready = now - self.requested_at >= ControllerConfig.flask_cooldown_s
+        fill = scene.flask if scene else None
+        if not ready or (fill is not None and fill < 0.10):
+            return False
+        threshold = 0.72 if fill is None else (0.54 if fill < 0.39 else 0.64)
+        if scene and scene.boss_active and fill is not None and fill >= 0.39:
+            threshold = 0.76
+        if 0.0 < hp < threshold and hp <= self.last_hp - 0.14:
+            self.last_hp, self.requested_at = hp, now
+            return True
+        return False
 
 
 def life_flask_fill(frame: np.ndarray) -> float | None:

@@ -29,7 +29,7 @@ from live_poe2_labels import PlateApproach
 from live_poe2_path import MapRoute, plan_route
 from live_poe2_trail import MapTrail
 from live_poe2_quest import QuestObserver, QuestScan, QuestState, scan_quest_frame, scan_stop_cue
-from live_poe2_survival import Survival, pack_roll_requested
+from live_poe2_survival import FlaskPlan, Survival, pack_roll_requested
 from live_poe2_steps import (
     DEFAULT_STATE_PATH,
     CampaignStep,
@@ -122,7 +122,7 @@ class CampaignMacroBrain:
         self._encounter: Encounter | None = None
         self._thunder = Thunder()
         self._survival = Survival()
-        self._flask_at = 1.0
+        self._flask = FlaskPlan()
         self._nav = RouteNavigator(init_step.explore_bias, init_step.id == "a1_riverbank")
         self._was_moving: bool = False
         self._was_approaching_click: bool = False
@@ -171,7 +171,7 @@ class CampaignMacroBrain:
         self._plates = PlateApproach()
         self._quest = None
         self._encounter = None
-        self._flask_at = 1.0
+        self._flask = FlaskPlan()
         self._click_until = -1e9
         self._click_kind = ""
         self._reset_navigation()
@@ -197,7 +197,7 @@ class CampaignMacroBrain:
                 self._thunder.cancel()
                 self._encounter = None
                 self._survival = Survival()
-                self._flask_at = 1.0
+                self._flask = FlaskPlan()
                 self._plates.reset()
                 self._scan_gen += 1
                 if not self._nav.blocked or disarmed:
@@ -460,6 +460,9 @@ class CampaignMacroBrain:
             return None
         cur_step = self._steps[self._idx]
         matched = match_step_by_zone_text(self._steps, ocr_text)
+        # A clipped "Clearfell Encampment" header can read as the distinct combat zone "Clearfell".
+        if self._quest and self._quest.stop_cue == "town" and matched and matched.id != cur_step.town_id:
+            matched = None
         if matched is not None and matched.id != cur_step.id:
             if matched.id == self._ocr_cand_id:
                 self._ocr_cand_hits += 1
@@ -494,6 +497,7 @@ class CampaignMacroBrain:
                 return None
             self._last_scan = scan
             self._encounter = pending.encounter
+            town_reading = False
             if scan.death_screen:
                 self._map_memory = None
                 self._quest_observer.reset()
@@ -502,7 +506,12 @@ class CampaignMacroBrain:
                 self._quest = self._quest_observer.update(pending.quest, timestamp_s=pending.time)
                 if self._quest.stop_cue in ("loading", "confirm_area", "town"):
                     # Invalidate last area geometry and any click before processing the new HUD.
-                    self._last_scan = replace(scan, menu_open=True)
+                    # The town stop is virtual. Keep reading an unobstructed, confirmed
+                    # header while the dispatch guard below keeps all inputs paused.
+                    town_reading = (self._quest.stop_cue == "town" and pending.quest.zone == "town"
+                                    and pending.gray is not None and not scan.menu_open and not scan.dialog_open)
+                    if not town_reading:
+                        self._last_scan = replace(scan, menu_open=True)
                     self._map_memory = self._encounter = None
                     self._reset_navigation()
                     pending = replace(pending, gray=None)
@@ -510,14 +519,17 @@ class CampaignMacroBrain:
                 self._thunder.cancel()
                 self._travel_sample = None
                 self._survival = Survival()
-                # Immediate safety override: clear pending OCR debounce and resume full scanning once overlay closes.
-                self._last_scan_t = -1e9
-                self._ocr_cand_id = None
-                self._ocr_cand_hits = 0
-                self._ocr_pending = None
-                return None
-            self._map_memory = pending.route
-            self._travel_sample = pending
+                if not town_reading:
+                    # Invalidate background work from before the menu, transition or death.
+                    self._scan_gen += 1
+                    self._last_scan_t = -1e9
+                    self._ocr_cand_id = None
+                    self._ocr_cand_hits = 0
+                    self._ocr_pending = None
+                    return None
+            else:
+                self._map_memory = pending.route
+                self._travel_sample = pending
             self._last_scan_t = pending.time
             if scan.zone_ocr:
                 to_save = self._apply_ocr_text_locked(scan.zone_ocr)
@@ -543,6 +555,7 @@ class CampaignMacroBrain:
         tel: dict[str, Any] | None,
         *,
         obs_flow_speed: float | None = None,
+        flask_ready: bool | None = None,
     ) -> tuple[dict[str, Any] | None, tuple[int, str, list[str]] | None]:
         """Atomically commit a prepared scan and run the state machine; returns `(tel_out, progress_to_save)`."""
         if not isinstance(tel, dict):
@@ -551,7 +564,7 @@ class CampaignMacroBrain:
             if not self._enabled:
                 return tel, None
             to_save = self._commit_scan_locked(pending)
-            out = self._decide_locked(tel, obs_flow_speed=obs_flow_speed)
+            out = self._decide_locked(tel, obs_flow_speed=obs_flow_speed, flask_ready=flask_ready)
             return out, to_save
 
     def decide(
@@ -573,6 +586,7 @@ class CampaignMacroBrain:
         tel: dict[str, Any],
         *,
         obs_flow_speed: float | None = None,
+        flask_ready: bool | None = None,
     ) -> dict[str, Any]:
         now = float(self._clock())
         step = self._steps[self._idx]
@@ -609,15 +623,8 @@ class CampaignMacroBrain:
                 out["recommendation_valid"] = True
             if self._starter_monk and step.id == "a1_riverbank" and ctrl_out and not ctrl_out.get("pause_inputs"):
                 hp = _finite(tel.get("hp_pct"), 1.0)
-                if hp >= 0.80:
-                    self._flask_at = 1.0
-                flask = self._encounter.flask if self._encounter else None
-                threshold = 0.72 if flask is None else (0.54 if flask < 0.39 else 0.64)
-                if self._encounter and self._encounter.boss_active and flask is not None and flask >= 0.39:
-                    threshold = 0.76
-                if (flask is None or flask >= 0.10) and 0.0 < hp < threshold and hp <= self._flask_at - 0.14:
+                if self._navigation_active and self._flask.request(hp, self._encounter, now, flask_ready):
                     ctrl_out["buttons"]["life_flask"] = True
-                    self._flask_at = hp
                 out["callout_banner"] = detail
                 if self._encounter is not None and now - self._encounter.time < 0.25:
                     out["cur_boxes"] = self._encounter.overlay(tel.get("cur_boxes"))
@@ -676,7 +683,8 @@ class CampaignMacroBrain:
         self._respawn_primed = False
 
         # 2. Safety guard: Pause ALL inputs (and leave OS mouse free) when menu or NPC dialog is open.
-        if scan.menu_open or scan.dialog_open:
+        arrived = self._starter_monk and step.id == "a1_town"
+        if scan.menu_open or scan.dialog_open or arrived or (self._quest and self._quest.stop_cue == "town"):
             self._click_until = -1e9
             self._click_kind = ""
             self._was_approaching_click = False
@@ -684,6 +692,8 @@ class CampaignMacroBrain:
             ctrl = make_nav_control(
                 dx=0.0, dy=0.0, cursor_mode="center_guard", aim_xy=hero_xy, click_lmb=False, pause_inputs=True, hero_xy=hero_xy,
             )
+            if arrived:
+                return _attach(ctrl, "TOWN", "Clearfell Encampment · inputs paused", moving=False)
             if self._quest:
                 cue = self._quest.stop_cue
                 if cue == "town":

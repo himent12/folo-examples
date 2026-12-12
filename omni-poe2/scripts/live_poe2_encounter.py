@@ -2,21 +2,25 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import math
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
-from PIL import Image
-
-from live_poe2_capture import correlate_spectra, cv2, phase_correlate_numpy, unit_spectrum
-from live_poe2_path import MapRoute, clearance_in
-from live_poe2_survival import life_flask_fill
-from live_poe2_rigidity import SceneHistory
+from live_poe2_capture import (
+    correlate_spectra,
+    cv2,
+    phase_correlate_numpy,
+    unit_spectrum,
+)
 from live_poe2_checkpoint import checkpoint_foot
 from live_poe2_miller import locate_miller
-from live_poe2_volley import Windup, scan_windup
+from live_poe2_path import MapRoute, clearance_in
+from live_poe2_rigidity import SceneHistory
+from live_poe2_survival import life_flask_fill
 from live_poe2_thunder import thunder_equipped
+from live_poe2_volley import Windup, scan_windup
+from PIL import Image
 
 Vec = tuple[float, float]
 
@@ -31,8 +35,16 @@ class Target:
 
     def box(self) -> dict[str, Any]:
         """Show the same target on the HUD that drives the controller."""
-        return dict(cx=self.xy[0], cy=self.xy[1], w=0.048, h=0.115, score=self.score,
-                    class_id=1, class_name="enemy", source=self.source)
+        return {
+            "cx": self.xy[0],
+            "cy": self.xy[1],
+            "w": 0.048,
+            "h": 0.115,
+            "score": self.score,
+            "class_id": 1,
+            "class_name": "enemy",
+            "source": self.source,
+        }
 
 
 @dataclass(frozen=True)
@@ -54,7 +66,7 @@ class Encounter:
     thunder_frames: int = 0
     pack: tuple[Target, ...] = ()
     boss_flash: Vec | None = None
-    history: SceneHistory = SceneHistory()
+    history: SceneHistory = field(default_factory=SceneHistory)
     rigid: bool = False
     hero_glow_until: float = -math.inf
     boss_active: bool = False
@@ -68,8 +80,11 @@ class Encounter:
 
     def on_miller(self, target: Target) -> bool:
         """Require a localized boss. The persistent nameplate also covers his summons."""
-        return (self.boss_active and self.miller_xy is not None
-                and _distance(target.xy, self.miller_xy, self.aspect) <= 0.12)
+        return (
+            self.boss_active
+            and self.miller_xy is not None
+            and _distance(target.xy, self.miller_xy, self.aspect) <= 0.12
+        )
 
     def overlay(self, boxes: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
         """Include sighted enemies on the HUD even if too far to chase or behind a wall."""
@@ -89,10 +104,13 @@ def _distance(a: Vec, b: Vec, aspect: float) -> float:
 
 
 def _playfield(x: float, y: float) -> bool:
-    return (0.08 < x < 0.92 and 0.105 < y < 0.795
-            and not (x > 0.765 and y < 0.385)
-            and not (x < 0.175 and y < 0.31)
-            and not (x < 0.26 and y > 0.65))
+    return (
+        0.08 < x < 0.92
+        and 0.105 < y < 0.795
+        and not (x > 0.765 and y < 0.385)
+        and not (x < 0.175 and y < 0.31)
+        and not (x < 0.26 and y > 0.65)
+    )
 
 
 def urgent_evasion(tel: dict[str, Any], encounter: Encounter | None) -> bool:
@@ -111,14 +129,24 @@ def urgent_evasion(tel: dict[str, Any], encounter: Encounter | None) -> bool:
             continue
         # Falling Thunder leaves two small orange streaks behind the Miller.
         # His compact attack warning has a separate, timed dodge above this step.
-        if (encounter and encounter.boss_active and encounter.thunder_frames >= 2
-                and b["class_id"] == 2 and 0 < _number(b.get("w")) < 0.10
-                and 0 < _number(b.get("h")) < 0.14):
+        if (
+            encounter
+            and encounter.boss_active
+            and encounter.thunder_frames >= 2
+            and b["class_id"] == 2
+            and 0 < _number(b.get("w")) < 0.10
+            and 0 < _number(b.get("h")) < 0.14
+        ):
             continue
         # A small hazard box on the highlighted body is often the misclassified zombie itself.
-        if encounter and encounter.target and _distance(xy, encounter.target.xy, encounter.aspect) < 0.065:
-            if b.get("class_id") == 2 and _number(b.get("w")) < 0.10:
-                continue
+        if (
+            encounter
+            and encounter.target
+            and _distance(xy, encounter.target.xy, encounter.aspect) < 0.065
+            and b.get("class_id") == 2
+            and _number(b.get("w")) < 0.10
+        ):
+            continue
         return True
     return False
 
@@ -127,9 +155,14 @@ def _box_sum(a: np.ndarray, ry: int, rx: int) -> np.ndarray:
     """Centered rectangular sums with zero padding and a NumPy integral-image fallback."""
     if cv2 is not None:
         # The largest window has 1,395 binary samples. Keep subtraction signed.
-        return cv2.boxFilter(a.view(np.uint8), cv2.CV_32S, (2 * rx + 1, 2 * ry + 1),
-                             normalize=False, borderType=cv2.BORDER_CONSTANT)
-    s = np.pad(a, ((ry+1, ry), (rx+1, rx))).cumsum(0, dtype=np.int32).cumsum(1, dtype=np.int32)
+        return cv2.boxFilter(
+            a.view(np.uint8),
+            cv2.CV_32S,
+            (2 * rx + 1, 2 * ry + 1),
+            normalize=False,
+            borderType=cv2.BORDER_CONSTANT,
+        )
+    s = np.pad(a, ((ry + 1, ry), (rx + 1, rx))).cumsum(0, dtype=np.int32).cumsum(1, dtype=np.int32)
     h, w = ry * 2 + 1, rx * 2 + 1
     return s[h:, w:] + s[:-h, :-w] - s[:-h, w:] - s[h:, :-w]
 
@@ -139,15 +172,15 @@ def dodge_prompt(frame: np.ndarray) -> bool:
     h, w = frame.shape[:2]
     if abs(w / h - 16 / 9) > 0.03 or h < 450:
         return False
-    title = frame[round(0.605 * h):round(0.631 * h), round(0.47 * w):round(0.525 * w)]
+    title = frame[round(0.605 * h) : round(0.631 * h), round(0.47 * w) : round(0.525 * w)]
     r, g, b = title.astype(np.int16).transpose(2, 0, 1)
     gold = (r > 100) & (g > 70) & (r - b > 46) & (g - b > 19)
     if not 0.055 < gold.mean() < 0.30 or gold.any(axis=0).mean() < 0.39:
         return False
-    panel = frame[round(0.60 * h):round(0.67 * h), round(0.409 * w):round(0.586 * w)]
+    panel = frame[round(0.60 * h) : round(0.67 * h), round(0.409 * w) : round(0.586 * w)]
     if np.count_nonzero(panel[:, :, 0] < 30) < 0.65 * panel.shape[0] * panel.shape[1]:
         return False
-    line = frame[round(0.644 * h):round(0.669 * h), round(0.409 * w):round(0.586 * w)]
+    line = frame[round(0.644 * h) : round(0.669 * h), round(0.409 * w) : round(0.586 * w)]
     pale = (line[:, :, 0] > 103) & (line[:, :, 1] > 95) & (line[:, :, 2] > 77)
     return bool(0.04 < pale.mean() < 0.22 and pale.any(axis=0).mean() > 0.36)
 
@@ -167,10 +200,9 @@ def _crimson_ring(r: np.ndarray, g: np.ndarray, b: np.ndarray) -> Vec | None:
     fine = _box_sum(red, 1, 1)
     height, width = red.shape
     for d, dy, dx in _WARNING_ARCS:
-        keep = (xx + 2*d < width) & (yy >= d) & (yy + d < height)
+        keep = (xx + 2 * d < width) & (yy >= d) & (yy + d < height)
         x, y = xx[keep] + d, yy[keep]
-        paired = ((patch[y, x+d] >= 6) & (patch[y, x] < 7)
-                  & ((patch[y-d, x] >= 3) | (patch[y+d, x] >= 3)))
+        paired = (patch[y, x + d] >= 6) & (patch[y, x] < 7) & ((patch[y - d, x] >= 3) | (patch[y + d, x] >= 3))
         x, y = x[paired], y[paired]
         if not x.size:
             continue
@@ -179,8 +211,7 @@ def _crimson_ring(r: np.ndarray, g: np.ndarray, b: np.ndarray) -> Vec | None:
         inner = fine[ry, rx]
         # Reward both coverage and thickness. A saturated arc gets no
         # extra credit for white pixels on just one side of the circle.
-        scores = ((outer >= 6).sum(1) + np.minimum(5, inner).sum(1) * 0.20
-                  + (outer >= 14).sum(1) * 0.45)
+        scores = (outer >= 6).sum(1) + np.minimum(5, inner).sum(1) * 0.20 + (outer >= 14).sum(1) * 0.45
         i = int(scores.argmax())
         if scores[i] >= 39:
             return float(x[i] + 58) / 640, float(y[i] + 22) / 360
@@ -188,8 +219,11 @@ def _crimson_ring(r: np.ndarray, g: np.ndarray, b: np.ndarray) -> Vec | None:
 
 
 _WARNING_ARCS = tuple(
-    (d, np.rint(np.sin(np.arange(24) * np.pi / 12) * d).astype(int),
-        np.rint(np.cos(np.arange(24) * np.pi / 12) * d).astype(int))
+    (
+        d,
+        np.rint(np.sin(np.arange(24) * np.pi / 12) * d).astype(int),
+        np.rint(np.cos(np.arange(24) * np.pi / 12) * d).astype(int),
+    )
     for d in (7, 10, 13, 16)
 )
 
@@ -207,37 +241,39 @@ def miller_flash(rgb: np.ndarray) -> Vec | None:
     ring = _crimson_ring(r, g, b)
     if ring is not None:
         return ring
-    bloom = ((r >= 130) & (rg >= 70) & (r - b >= 35) & (bg >= 10)) | (
-        (r >= 225) & (rg >= 45) & (bg >= 5)
-    )
+    bloom = ((r >= 130) & (rg >= 70) & (r - b >= 35) & (bg >= 10)) | ((r >= 225) & (rg >= 45) & (bg >= 5))
     if np.count_nonzero(bloom) >= 24:
         thick = _box_sum(bloom, 3, 3)
         y, x = np.unravel_index(thick.argmax(), thick.shape)
         if thick[y, x] >= 21:
             # A bright core must coincide with the bloom. Disconnected hover
             # outlines, damage text and lightning sparks are insufficient.
-            region = np.s_[max(0, y-13):y+14, max(0, x-13):x+14]
+            region = np.s_[max(0, y - 13) : y + 14, max(0, x - 13) : x + 14]
             core = (r[region] >= 175) & (rg[region] >= 75) & (bg[region] >= 20)
             # A lightning impact is mostly white with a thin magenta rim.
             # Require carmine across the bloom if no ring has formed.
             coat = bg[region][bloom[region]]
-            if (np.count_nonzero(thick[region] >= 19) >= 17
-                    and np.count_nonzero(coat >= 26) >= 0.75 * coat.size
-                    and np.count_nonzero(_box_sum(core, 2, 2) >= 8) >= 10):
-                return float(x+58) / 640, float(y+22) / 360
+            if (
+                np.count_nonzero(thick[region] >= 19) >= 17
+                and np.count_nonzero(coat >= 26) >= 0.75 * coat.size
+                and np.count_nonzero(_box_sum(core, 2, 2) >= 8) >= 10
+            ):
+                return float(x + 58) / 640, float(y + 22) / 360
     # On the PC HUD the warning sometimes appears nearly pure red against
     # the burning barricade. Require a larger, highly saturated patch.
-    hot = (r >= 140) & (rg >= 100) & (r-b >= 55) & (bg >= 2) & (g < 102)
+    hot = (r >= 140) & (rg >= 100) & (r - b >= 55) & (bg >= 2) & (g < 102)
     if np.count_nonzero(hot) >= 50:
         density = _box_sum(hot, 3, 3)
         y, x = np.unravel_index(density.argmax(), density.shape)
-        region = np.s_[max(0, y-18):y+19, max(0, x-18):x+19]
+        region = np.s_[max(0, y - 18) : y + 19, max(0, x - 18) : x + 19]
         if density[y, x] >= 25 and np.count_nonzero(density[region] >= 16) >= 90:
-            return float(x+58) / 640, float(y+22) / 360
+            return float(x + 58) / 640, float(y + 22) / 360
     return None
 
 
-def _wounded_bars(rgb: np.ndarray, r_full: np.ndarray, on_pf: np.ndarray, y_off: int = 0, x_off: int = 0) -> list[Target]:
+def _wounded_bars(
+    rgb: np.ndarray, r_full: np.ndarray, on_pf: np.ndarray, y_off: int = 0, x_off: int = 0
+) -> list[Target]:
     """Recover short red fills by verifying the rest of the empty 19 px rail at 360p."""
     if int(np.count_nonzero(on_pf)) < 2:
         return []
@@ -272,9 +308,9 @@ def _wounded_bars(rgb: np.ndarray, r_full: np.ndarray, on_pf: np.ndarray, y_off:
             if int(np.count_nonzero(on_pf[y0_p:y1_p, x0_p:x1_p])) > (end - x) * 3:
                 continue
             xy = (x + 9.5) / 640, (y + 27) / 360
-            if _playfield(*xy) or (0.30 < xy[0] < 0.71 and 0.79 <= xy[1] <= 0.825):
-                if not any(math.dist(t.xy, xy) < 0.02 for t in out):
-                    out.append(Target(xy, "health bar", 0.92))
+            visible = _playfield(*xy) or (0.30 < xy[0] < 0.71 and 0.79 <= xy[1] <= 0.825)
+            if visible and not any(math.dist(t.xy, xy) < 0.02 for t in out):
+                out.append(Target(xy, "health bar", 0.92))
     return out
 
 
@@ -302,7 +338,7 @@ def _red_targets(
         strong = pred[area] & (pr[area] >= 85) & (prg[area] >= 48) & (prb[area] >= 35)
         title = np.s_[1:11, 41:83]
         white = (pr[title] > 136) & (pg[title] > 126) & (pb[title] > 121)
-        named = (int(strong[:, :21].sum()) >= 10 or int(strong.sum(1).max()) >= 40 or int(white.sum()) >= 8)
+        named = int(strong[:, :21].sum()) >= 10 or int(strong.sum(1).max()) >= 40 or int(white.sum()) >= 8
 
     # Split and difference the combined playfield + windup ROI [36:284, 50:590] once.
     roi = rgb[36:284, 50:590]
@@ -312,8 +348,12 @@ def _red_targets(
         rb_roi = cv2.subtract(r_roi, b_roi)
         gb_roi = cv2.subtract(g_roi, b_roi)
         windup_ch = (
-            r_roi[2:, 51:488], g_roi[2:, 51:488], b_roi[2:, 51:488],
-            rg_roi[2:, 51:488], rb_roi[2:, 51:488], gb_roi[2:, 51:488],
+            r_roi[2:, 51:488],
+            g_roi[2:, 51:488],
+            b_roi[2:, 51:488],
+            rg_roi[2:, 51:488],
+            rb_roi[2:, 51:488],
+            gb_roi[2:, 51:488],
         )
     else:
         r_roi, g_roi, b_roi = roi.astype(np.int16).transpose(2, 0, 1)
@@ -367,7 +407,7 @@ def _red_targets(
         # `red` is zero outside [36:278, 50:590], so a 45x31 box only has nonzero sums on [14:300, 35:605].
         rh, rw = red.shape
         red_pad = np.zeros((rh + 44, rw + 30), dtype=np.uint8)
-        red_pad[22:22 + rh, 15:15 + rw] = red
+        red_pad[22 : 22 + rh, 15 : 15 + rw] = red
         if cv2 is not None:
             sums = cv2.boxFilter(red_pad, cv2.CV_16S, (31, 45), normalize=False, borderType=cv2.BORDER_CONSTANT)
         else:
@@ -479,7 +519,11 @@ def _motion(
             rx0 = max(x - 6, x0)
             rx1 = min(x + 7, x1)
             if ry1 > ry0 and rx1 > rx0:
-                bright = int(np.count_nonzero(mask[ry0:ry1, rx0:rx1] & light_sub[ry0 - y0 : ry1 - y0, rx0 - x0 : rx1 - x0]))
+                bright = int(
+                    np.count_nonzero(
+                        mask[ry0:ry1, rx0:rx1] & light_sub[ry0 - y0 : ry1 - y0, rx0 - x0 : rx1 - x0]
+                    )
+                )
             else:
                 bright = 0
         else:
@@ -489,7 +533,9 @@ def _motion(
     return shift, tuple(candidates)
 
 
-def _downsample_for_observe(frame: Image.Image | np.ndarray, a: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+def _downsample_for_observe(
+    frame: Image.Image | np.ndarray, a: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     """Produce `(rgb_640x360_u8, gray_320x180_i16, gray_320x180_u8)` with OpenCV fast path and PIL fallback."""
     h, w = a.shape[:2]
     if cv2 is not None and a.dtype == np.uint8 and (w, h) in ((1280, 720), (640, 360)):
@@ -517,7 +563,7 @@ def _experience(frame: np.ndarray) -> float | None:
     if h < 500 or half >= w // 2:
         return None
     left = w // 2 - half
-    strip = frame[h - round(h * 7 / 720):h - round(h * 4 / 720), left:left + 2 * half, :3]
+    strip = frame[h - round(h * 7 / 720) : h - round(h * 4 / 720), left : left + 2 * half, :3]
     r, g, b = strip.astype(np.int16).transpose(2, 0, 1)
     gold = ((r > 115) & (r > g + 7) & (g > b + 8) & (r > b + 31)).any(axis=0)
     # The fill starts at the left cap, with small gaps at segment boundaries.
@@ -528,8 +574,14 @@ def _experience(frame: np.ndarray) -> float | None:
     return float((filled[-1] + 1) / gold.size)
 
 
-def observe(frame: Image.Image | np.ndarray, boxes: list[dict[str, Any]] | None, now: float,
-            previous: Encounter | None, *, boss_active: bool = False) -> Encounter | None:
+def observe(
+    frame: Image.Image | np.ndarray,
+    boxes: list[dict[str, Any]] | None,
+    now: float,
+    previous: Encounter | None,
+    *,
+    boss_active: bool = False,
+) -> Encounter | None:
     """Associate silhouettes across distinct frames after removing camera travel."""
     a = np.asarray(frame)
     if a.ndim != 3 or a.shape[2] < 3 or min(a.shape[:2]) < 160:
@@ -550,18 +602,24 @@ def observe(frame: Image.Image | np.ndarray, boxes: list[dict[str, Any]] | None,
     hero_glow_until = previous.hero_glow_until if previous else -math.inf
     if not visible:
         red, green, blue = rgb[130:185, 305:334].astype(np.int16).transpose(2, 0, 1)
-        glow = (red > 90) & (red-green > 42) & (red-blue > 9) & (blue > 40)
+        glow = (red > 90) & (red - green > 42) & (red - blue > 9) & (blue > 40)
         if np.count_nonzero(glow) >= 115:
             hero_glow_until = now + 0.30
     experience = _experience(a)
     last_kill = previous.last_kill if previous else -math.inf
-    cur_motion_fft = unit_spectrum(gray_u8[16:148, 54:266] if gray_u8 is not None else gray[16:148, 54:266], _FFT_MOTION)
+    cur_motion_fft = unit_spectrum(
+        gray_u8[16:148, 54:266] if gray_u8 is not None else gray[16:148, 54:266], _FFT_MOTION
+    )
     if previous:
         mc = previous._motion_cache
         if mc is not None and mc[0] is previous.gray:
             prev_mfft, prev_u8 = mc[1], mc[2]
         else:
-            prev_mfft = unit_spectrum(previous.gray[16:148, 54:266], _FFT_MOTION) if previous.gray.shape == (180, 320) else None
+            prev_mfft = (
+                unit_spectrum(previous.gray[16:148, 54:266], _FFT_MOTION)
+                if previous.gray.shape == (180, 320)
+                else None
+            )
             prev_u8 = None
         shift, motion = _motion(
             gray,
@@ -574,9 +632,14 @@ def observe(frame: Image.Image | np.ndarray, boxes: list[dict[str, Any]] | None,
     else:
         shift, motion = (0.0, 0.0), ()
     fallen = previous.fallen if previous else None
-    if (previous and previous.target and experience is not None and previous.experience is not None
-            and (experience - previous.experience > 0.006 or (previous.experience > 0.90 and experience < 0.15))
-            and _distance(previous.target.xy, hero, aspect) < 0.22):
+    if (
+        previous
+        and previous.target
+        and experience is not None
+        and previous.experience is not None
+        and (experience - previous.experience > 0.006 or (previous.experience > 0.90 and experience < 0.15))
+        and _distance(previous.target.xy, hero, aspect) < 0.22
+    ):
         last_kill = now
         fallen = previous.target.xy
     if fallen is not None:
@@ -585,8 +648,9 @@ def observe(frame: Image.Image | np.ndarray, boxes: list[dict[str, Any]] | None,
             fallen = None
     recovering = now - last_kill < 2.75
     history = previous.history if previous else SceneHistory()
-    history = history.step(gray, now, shift, aspect, fallen if last_kill == now else None,
-                           tuple(cue.xy for cue in visible))
+    history = history.step(
+        gray, now, shift, aspect, fallen if last_kill == now else None, tuple(cue.xy for cue in visible)
+    )
     tracked = None
     if previous:
         if previous.target:
@@ -639,10 +703,14 @@ def observe(frame: Image.Image | np.ndarray, boxes: list[dict[str, Any]] | None,
         # sighting at the camera-adjusted location can start melee.
         if not boss_active and 0.14 <= score < 0.56 and moving and distance <= 0.163:
             old_xy = xy[0] - shift[0], xy[1] - shift[1]
-            moving = bool(previous and now - previous.time <= 0.24 and (
-                any(_distance(old_xy, p, aspect) < 0.085 for p in previous.nearby_boxes)
-                or any(_distance(old_xy, t.xy, aspect) < 0.085 for t in previous.visible)
-            ))
+            moving = bool(
+                previous
+                and now - previous.time <= 0.24
+                and (
+                    any(_distance(old_xy, p, aspect) < 0.085 for p in previous.nearby_boxes)
+                    or any(_distance(old_xy, t.xy, aspect) < 0.085 for t in previous.visible)
+                )
+            )
         # In the Miller arena, a distant stationary shape may be a sentry
         # behind the barricade. Keep it available to hover, but require
         # stronger evidence to break pursuit or walk towards it.
@@ -675,17 +743,23 @@ def observe(frame: Image.Image | np.ndarray, boxes: list[dict[str, Any]] | None,
     confirmed = [t for t in candidates if t.source not in ("approaching motion", "FOLO proposal")]
     target = min(confirmed or candidates, key=priority, default=None)
     seen = now
-    if (previous and previous.target and tracked and previous.seen > last_kill
-            and now - previous.seen < 0.24 and _playfield(*tracked)):
+    if (
+        previous
+        and previous.target
+        and tracked
+        and previous.seen > last_kill
+        and now - previous.seen < 0.24
+        and _playfield(*tracked)
+    ):
         brief_flash = (
             previous.target.source in ("health bar", "target outline")
             and now - previous.seen < 0.17
             and _distance(tracked, hero, aspect) <= 0.155
-            and target is not None and target.source == "FOLO"
+            and target is not None
+            and target.source == "FOLO"
             and _distance(tracked, target.xy, aspect) > 0.11
         )
-        rejected = (not boss_active and previous.target.source == "FOLO"
-                    and history.stationary(tracked, aspect))
+        rejected = not boss_active and previous.target.source == "FOLO" and history.stationary(tracked, aspect)
         if not rejected and (not confirmed or brief_flash):
             target = Target(tracked, previous.target.source, previous.target.score)
             seen = previous.seen
@@ -699,31 +773,69 @@ def observe(frame: Image.Image | np.ndarray, boxes: list[dict[str, Any]] | None,
     # chance to expose a live outline. A jump in confidence alone shouldn't
     # start a swing against the same rigid patch when the camera pans.
     just_inspected = bool(
-        not boss_active and previous and previous.target and previous.target.source == "FOLO proposal"
-        and 0.10 <= now - previous.seen <= 0.24 and tracked and target
+        not boss_active
+        and previous
+        and previous.target
+        and previous.target.source == "FOLO proposal"
+        and 0.10 <= now - previous.seen <= 0.24
+        and tracked
+        and target
         and _distance(tracked, target.xy, aspect) < 0.045
     )
-    rigid = bool(target and target.source == "FOLO" and _distance(target.xy, hero, aspect) <= 0.19
-                 and history.rigid(target.xy, aspect, stale=seen < now, inspected=just_inspected))
+    rigid = bool(
+        target
+        and target.source == "FOLO"
+        and _distance(target.xy, hero, aspect) <= 0.19
+        and history.rigid(target.xy, aspect, stale=seen < now, inspected=just_inspected)
+    )
     if target and seen == now and not boss_active:
         # Refresh a rejected patch only while the pixels still move with the
         # ground. Repeated detections alone cannot extend the timeout.
-        recheck = (target.source == "FOLO proposal" and history.stationary(target.xy, aspect)
-                   and history.rigid(target.xy, aspect, stale=False))
+        recheck = (
+            target.source == "FOLO proposal"
+            and history.stationary(target.xy, aspect)
+            and history.rigid(target.xy, aspect, stale=False)
+        )
         if rigid or recheck:
             history = history.inspected(target.xy)
-    if (not boss_active and target and target.source == "FOLO" and not rigid
-            and _distance(target.xy, hero, aspect) <= 0.175):
+    if (
+        not boss_active
+        and target
+        and target.source == "FOLO"
+        and not rigid
+        and _distance(target.xy, hero, aspect) <= 0.175
+    ):
         # An extrapolated position cannot overturn an earlier rejection. A new
         # detection, bar or outline can. This check does not affect pursuit.
         rigid = bool(previous and previous.rigid and seen < now) or history.static_contact(target.xy, aspect)
     flask = life_flask_fill(a)
     foot = checkpoint_foot(rgb) if flask is not None and flask < 0.10 else None
-    return Encounter(now, gray, motion, target, seen, aspect, visible, experience, last_kill, fallen,
-                     flask, windup, thunder_frames, pack,
-                     miller_flash(rgb) if boss_active else None, history, rigid, hero_glow_until,
-                     boss_active, boss_active and dodge_prompt(a), body, foot,
-                     (gray, cur_motion_fft, gray_u8), tuple(nearby))
+    return Encounter(
+        now,
+        gray,
+        motion,
+        target,
+        seen,
+        aspect,
+        visible,
+        experience,
+        last_kill,
+        fallen,
+        flask,
+        windup,
+        thunder_frames,
+        pack,
+        miller_flash(rgb) if boss_active else None,
+        history,
+        rigid,
+        hero_glow_until,
+        boss_active,
+        boss_active and dodge_prompt(a),
+        body,
+        foot,
+        (gray, cur_motion_fft, gray_u8),
+        tuple(nearby),
+    )
 
 
 def arena_reposition(route: MapRoute) -> Vec:
@@ -738,8 +850,9 @@ def arena_reposition(route: MapRoute) -> Vec:
     return math.cos(i * math.pi / 4), math.sin(i * math.pi / 4)
 
 
-def melee_command(encounter: Encounter | None, now: float, hero: Vec,
-                  route: MapRoute | None, striking: bool = False) -> tuple[Target, float, float, bool] | None:
+def melee_command(
+    encounter: Encounter | None, now: float, hero: Vec, route: MapRoute | None, striking: bool = False
+) -> tuple[Target, float, float, bool] | None:
     """Walk into range, stop and swing. Do not pursue a fading track or push into a wall."""
     if encounter is None or encounter.target is None or now - encounter.seen > 0.25:
         return None

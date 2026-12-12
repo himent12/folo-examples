@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import heapq
 import math
+from dataclasses import dataclass, field
 
 import numpy as np
-from PIL import Image
-
-from live_poe2_capture import correlate_spectra, cv2, phase_correlate_numpy, unit_spectrum
+from live_poe2_capture import (
+    correlate_spectra,
+    cv2,
+    phase_correlate_numpy,
+    unit_spectrum,
+)
 from live_poe2_trail import Fix, MapTrail
+from PIL import Image
 
 _K3 = np.ones((3, 3), dtype=np.uint8)
 _K5 = np.ones((5, 5), dtype=np.uint8)
@@ -72,7 +76,7 @@ def _crop(rgb: np.ndarray) -> tuple[np.ndarray, bool] | None:
     # The older, inset HUD has a wider right margin. Never treat quest text as a pin.
     for inset, margin in ((False, 0.132), (True, 0.176)):
         x = w - round(h * margin)
-        a = rgb[y - side // 2:y - side // 2 + side, x - side // 2:x - side // 2 + side, :3]
+        a = rgb[y - side // 2 : y - side // 2 + side, x - side // 2 : x - side // 2 + side, :3]
         if a.shape[:2] != (side, side):
             continue
         if side != _SIDE:
@@ -95,9 +99,7 @@ def _crop(rgb: np.ndarray) -> tuple[np.ndarray, bool] | None:
 def _spread(mask: np.ndarray) -> np.ndarray:
     """One-pixel dilation without wrapping around the minimap edges."""
     if cv2 is not None:
-        return cv2.dilate(
-            mask.view(np.uint8), _K3, borderType=cv2.BORDER_CONSTANT, borderValue=0
-        ).view(bool)
+        return cv2.dilate(mask.view(np.uint8), _K3, borderType=cv2.BORDER_CONSTANT, borderValue=0).view(bool)
     across = mask.copy()
     across[:, 1:] |= mask[:, :-1]
     across[:, :-1] |= mask[:, 1:]
@@ -110,9 +112,7 @@ def _spread(mask: np.ndarray) -> np.ndarray:
 def _spread2(mask: np.ndarray) -> np.ndarray:
     """Two-pixel square dilation (`_spread(_spread(mask))`) without edge wrap."""
     if cv2 is not None:
-        return cv2.dilate(
-            mask.view(np.uint8), _K5, borderType=cv2.BORDER_CONSTANT, borderValue=0
-        ).view(bool)
+        return cv2.dilate(mask.view(np.uint8), _K5, borderType=cv2.BORDER_CONSTANT, borderValue=0).view(bool)
     return _spread(_spread(mask))
 
 
@@ -123,14 +123,17 @@ def _neighbors(mask: np.ndarray) -> np.ndarray:
             mask.view(np.uint8), cv2.CV_8U, (3, 3), normalize=False, borderType=cv2.BORDER_CONSTANT
         )
     padded = np.pad(mask.astype(np.uint8), 1)
-    return sum(padded[y:y + mask.shape[0], x:x + mask.shape[1]] for y in range(3) for x in range(3))
+    return sum(padded[y : y + mask.shape[0], x : x + mask.shape[1]] for y in range(3) for x in range(3))
 
 
 def _cells(pixels: np.ndarray) -> np.ndarray:
     if cv2 is not None and pixels.shape == (_SIDE, _SIDE):
-        return cv2.boxFilter(
-            pixels.view(np.uint8), cv2.CV_8U, (3, 3), normalize=False, borderType=cv2.BORDER_CONSTANT
-        )[1::3, 1::3] > 0
+        return (
+            cv2.boxFilter(
+                pixels.view(np.uint8), cv2.CV_8U, (3, 3), normalize=False, borderType=cv2.BORDER_CONSTANT
+            )[1::3, 1::3]
+            > 0
+        )
     return pixels.reshape(_SIZE, 3, _SIZE, 3).any(axis=(1, 3))
 
 
@@ -158,12 +161,13 @@ def _trail_cells(trail: tuple[Vec, ...]) -> np.ndarray:
             visited[cy, cx] = True
     if visited.any():
         visited = _spread(visited)
-        visited[_C - 3:_C + 4, _C - 3:_C + 4] = False
+        visited[_C - 3 : _C + 4, _C - 3 : _C + 4] = False
     return visited
 
 
-def _path(grid: np.ndarray, trail: tuple[Vec, ...], heading: Vec, avoid: Vec | None,
-          destination: Vec | None = None) -> tuple[Vec | None, Vec | None]:
+def _path(
+    grid: np.ndarray, trail: tuple[Vec, ...], heading: Vec, avoid: Vec | None, destination: Vec | None = None
+) -> tuple[Vec | None, Vec | None]:
     """Dijkstra over connected floor cells with wall clearance and a penalty for returning to the trail."""
     # Flatten in x-major order to preserve the previous heap tie-break (cost, x, y).
     near = _spread(grid)
@@ -583,8 +587,10 @@ def _corridor(
     for x, y in route[-8:]:
         idx = round(math.atan2(y, x) * 4 / math.pi) % 8
         step, sx, sy, _ = steps[idx]
-        if not any(blocked_b[i + step] or (sx and sy and (blocked_b[i + sx] or blocked_b[i + sy]))
-                   for i in (start + step * k for k in range(max(abs(x), abs(y))))):
+        if not any(
+            blocked_b[i + step] or (sx and sy and (blocked_b[i + sx] or blocked_b[i + sy]))
+            for i in (start + step * k for k in range(max(abs(x), abs(y))))
+        ):
             dx, dy = _DIRS[idx]
             break
     norm = math.hypot(dx, dy)
@@ -736,9 +742,12 @@ def plan_route(
             r0, g0, b0 = rgb_ch
             rock = (r0 >= 22) & (r0 < 155) & (b0 - r0 <= 2) & (r0 - b0 <= 8) & (abs(g0 - r0) <= 8)
         if cv2 is not None and rock.shape == (_SIDE, _SIDE):
-            dense = cv2.boxFilter(
-                rock.view(np.uint8), cv2.CV_8U, (3, 3), normalize=False, borderType=cv2.BORDER_CONSTANT
-            )[1::3, 1::3] >= 5
+            dense = (
+                cv2.boxFilter(
+                    rock.view(np.uint8), cv2.CV_8U, (3, 3), normalize=False, borderType=cv2.BORDER_CONSTANT
+                )[1::3, 1::3]
+                >= 5
+            )
         else:
             dense = rock.reshape(_SIZE, 3, _SIZE, 3).sum(axis=(1, 3)) >= 5
         grid |= dense & (_neighbors(dense) >= 7)
@@ -782,7 +791,7 @@ def plan_route(
         extent = max(abs(fx + dx), abs(fy + dy))
         if confidence > 0.30 and math.hypot(dx, dy) < 8 and 78 <= extent <= 185:
             preferred = fx + dx, fy + dy
-    if guide is not None and terrain is not None:
+    if guide is not None:
         fix = guide.locate(walls, previous.fix if previous else None, shift, cur_fft=walls_fft)
         if fix is not None and not guide.arrived(fix):
             walked = guide.footsteps(fix)
@@ -796,8 +805,10 @@ def plan_route(
                 x, y = _CENTER + dx, _CENTER + dy
                 if not (2 <= x < walls.shape[1] - 2 and 2 <= y < walls.shape[0] - 2):
                     continue
-                goal_mask[y-2:y+3, x-2:x+3] = True
-                _crossing(walls, solid, terrain, goal_mask, rgb_ch)
+                goal_mask[y - 2 : y + 3, x - 2 : x + 3] = True
+                # Inset maps expose the same registered walls, without the rock texture.
+                if terrain is not None:
+                    _crossing(walls, solid, terrain, goal_mask, rgb_ch)
                 choice = _corridor(solid, goal_mask, avoid, heading, terrain, walked)
                 if choice is not None:
                     return MapRoute(*choice, walls, trail, shift, _distances(grid), preferred, fix, fft_cache)
@@ -817,5 +828,7 @@ def plan_route(
     if not inset and preferred is None and cyan is None:
         projected = (3 * destination[0], 3 * destination[1]) if destination else None
         choice = _passage(pixels, solid, heading, trail, projected, avoid)
-    direction, goal = choice or _path(grid, () if unexplored else trail, heading, avoid, preferred or destination)
+    direction, goal = choice or _path(
+        grid, () if unexplored else trail, heading, avoid, preferred or destination
+    )
     return MapRoute(direction, goal, walls, trail, shift, _distances(grid), preferred, None, fft_cache)

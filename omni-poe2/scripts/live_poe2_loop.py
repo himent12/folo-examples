@@ -5,13 +5,13 @@ from __future__ import annotations
 import contextlib
 import threading
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 import numpy as np
-
 from live_poe2_campaign import CampaignMacroBrain
 from live_poe2_capture import LiveSignalExtractor, ScreenCaptureSource, VideoFrameSource
-from live_poe2_control import DesktopController
+from live_poe2_control import MAX_INPUT_AGE_S, DesktopController
 from live_poe2_rpc import AsyncInferenceWorker
 from live_poe2_window import WindowFrameStream
 
@@ -25,22 +25,35 @@ def _infer_flags_for_mode(mode: str, fast_actor_only: bool) -> tuple[bool, bool]
     return False, False
 
 
-def _fresh_model(worker: AsyncInferenceWorker, frame: Any, kwargs: dict[str, Any],
-                 captured_at: float, screen_active: bool) -> tuple[dict[str, Any] | None, Any]:
+def _fresh_model(
+    worker: AsyncInferenceWorker, frame: Any, kwargs: dict[str, Any], captured_at: float, screen_active: bool
+) -> tuple[dict[str, Any] | None, Any]:
     """Queue the newest observation without waiting for an older GPU call or acting on stale boxes."""
     worker.submit(dict(kwargs, frame_pil=frame, captured_at=captured_at))
     tel, imag, _, error, model_hz = worker.snapshot()
     if error:
         raise RuntimeError(error)
     age = time.perf_counter() - tel["captured_at"] if tel is not None else float("inf")
-    if tel is not None and 0.0 <= age <= 0.15:
-        return dict(tel, hp_pct=kwargs["hp_pct"], mana_pct=kwargs["mana_pct"],
-                    model_age_ms=1000 * age, model_hz=model_hz), imag
+    if tel is not None and 0.0 <= age < MAX_INPUT_AGE_S:
+        return dict(
+            tel,
+            hp_pct=kwargs["hp_pct"],
+            mana_pct=kwargs["mana_pct"],
+            model_age_ms=1000 * age,
+            model_hz=model_hz,
+        ), imag
     if not screen_active:
         return None, None
     # Current pixels still support steering and melee. Never replay an old policy command.
-    return dict(hp_pct=kwargs["hp_pct"], mana_pct=kwargs["mana_pct"], cur_boxes=[],
-                cur_threat_risk=0.0, recommendation_valid=False, screen_only=True, model_hz=model_hz), None
+    return {
+        "hp_pct": kwargs["hp_pct"],
+        "mana_pct": kwargs["mana_pct"],
+        "cur_boxes": [],
+        "cur_threat_risk": 0.0,
+        "recommendation_valid": False,
+        "screen_only": True,
+        "model_hz": model_hz,
+    }, None
 
 
 class FastControlLoop:
@@ -163,8 +176,14 @@ class FastControlLoop:
     def snapshot(self) -> tuple[Any, dict[str, Any] | None, Any, Any, str | None, float, str, bool]:
         with self._lock:
             return (
-                self._frame, self._controller.display_telemetry(self._tel), self._imag, self._src_frame,
-                self._err, self._hz, self._status_note, self._eof,
+                self._frame,
+                self._controller.display_telemetry(self._tel),
+                self._imag,
+                self._src_frame,
+                self._err,
+                self._hz,
+                self._status_note,
+                self._eof,
             )
 
     def _capture_wait_locked(self, note: str) -> None:
@@ -197,11 +216,15 @@ class FastControlLoop:
         try:
             try:
                 src = self._source_factory()
-                if self._macro is not None and self._macro.starter_monk and not isinstance(src, VideoFrameSource):
+                if (
+                    self._macro is not None
+                    and self._macro.starter_monk
+                    and not isinstance(src, VideoFrameSource)
+                ):
                     # The capture loop already paces submissions. Always take its newest pending frame.
                     self._async = AsyncInferenceWorker(self._client, model_hz=0.0)
                 model_context = None
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - Report setup failures from capture plugins to the HUD.
                 msg = f"Capture init failed: {exc}"
                 with self._lock:
                     self._err = msg
@@ -249,7 +272,7 @@ class FastControlLoop:
                     if isinstance(src, WindowFrameStream) and src.last_captured_at is not None:
                         captured_at = src.last_captured_at
                     note = src.status_note
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - Any capture failure must suspend desktop input.
                     fr, note = None, f"Capture error: {exc}"
                 self._controller.set_target_hwnd(getattr(src, "target_hwnd", None))
                 if isinstance(src, VideoFrameSource) and src.consume_rewound():
@@ -318,7 +341,13 @@ class FastControlLoop:
                     if rx:
                         infer_kw["reflex_only"] = True
                     if self._async is not None and self._macro is not None:
-                        context = (job_gen, mode, horizon, self._controller.navigation_active, getattr(src, "target_hwnd", None))
+                        context = (
+                            job_gen,
+                            mode,
+                            horizon,
+                            self._controller.navigation_active,
+                            getattr(src, "target_hwnd", None),
+                        )
                         if context != model_context:
                             if model_context is not None or do_reset:
                                 self._async.request_reset()
@@ -328,13 +357,20 @@ class FastControlLoop:
                         tel, imag = _fresh_model(self._async, fr, infer_kw, captured_at, active)
                     else:
                         tel, imag = self._client.infer(fr, **infer_kw)
+                    # Preserve the observation time across macro overrides and cursor interpolation.
+                    oldest = min(captured_at, (tel or {}).get("captured_at", captured_at))
                     pending_scan = None
                     if self._macro is not None and isinstance(tel, dict):
-                        self._macro.set_navigation_active(self._controller.navigation_active,
-                                                          disarmed=self._controller.enabled and not self._controller.armed)
+                        self._macro.set_navigation_active(
+                            self._controller.navigation_active,
+                            disarmed=self._controller.enabled and not self._controller.armed,
+                        )
                         det_boxes = tel.get("cur_boxes") if isinstance(tel.get("cur_boxes"), list) else None
                         pending_scan = self._macro.prepare_scan(
-                            fr_rgb, det_boxes=det_boxes, async_ocr=True, enemy_proposals=tel.get("enemy_proposals"),
+                            fr_rgb,
+                            det_boxes=det_boxes,
+                            async_ocr=True,
+                            enemy_proposals=tel.get("enemy_proposals"),
                         )
                     dt = max(1e-4, t_loop - prev_loop) if prev_loop else 0.0
                     prev_loop = t_loop
@@ -345,7 +381,10 @@ class FastControlLoop:
                         if not stale:
                             if self._macro is not None:
                                 tel, progress_to_save = self._macro.commit_scan_and_decide(
-                                    pending_scan, tel, obs_flow_speed=flow,
+                                    pending_scan,
+                                    tel,
+                                    obs_flow_speed=flow,
+                                    flask_ready=self._controller.flask_ready,
                                 )
                             self._frame = fr
                             self._tel = tel
@@ -354,15 +393,17 @@ class FastControlLoop:
                             self._err = None
                             self._hz = 1.0 / ema_dt if ema_dt else 0.0
                             self._status_note = note
-                            oldest = min(captured_at, (tel or {}).get("captured_at", captured_at))
-                            if self._async is not None and time.perf_counter() - oldest > 0.15:
+                            live = self._controller.enabled or self._async is not None
+                            if live and not 0 <= time.perf_counter() - oldest < MAX_INPUT_AGE_S:
                                 self._controller.release_all()
                                 self._capture_wait_locked("Frame expired during processing · inputs released")
                             else:
-                                self._controller.apply(tel)
+                                self._controller.apply(
+                                    dict(tel, captured_at=oldest) if tel is not None else None
+                                )
                     if progress_to_save is not None and self._macro is not None:
                         self._macro.persist_progress(*progress_to_save)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - Release keys even if a model or controller plugin fails.
                     self._controller.release_all()
                     with self._lock:
                         stale = (job_gen != self._reset_gen) or self._reset_req or self._stop

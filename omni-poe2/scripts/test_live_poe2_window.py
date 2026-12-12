@@ -4,9 +4,8 @@ import sys
 import unittest
 from unittest.mock import Mock, patch
 
-import numpy as np
-
 import live_poe2_window as window
+import numpy as np
 
 
 class WindowStreamTests(unittest.TestCase):
@@ -19,9 +18,13 @@ class WindowStreamTests(unittest.TestCase):
         self.enterContext(patch.dict(sys.modules, cv2=cv, windows_capture=Mock(WindowsCapture=self.factory)))
         self.enterContext(patch.object(window, "enable_dpi_awareness"))
         self.clock = self.enterContext(patch.object(window.time, "perf_counter", return_value=10.05))
-        self.locate = self.enterContext(patch.object(
-            window, "find_window_client_rect_with_hwnd", return_value=(42, (0, 0, 8, 6)),
-        ))
+        self.locate = self.enterContext(
+            patch.object(
+                window,
+                "find_window_client_rect_with_hwnd",
+                return_value=(42, (0, 0, 8, 6)),
+            )
+        )
         self.src = window.WindowFrameStream("game", compact=False)
         self.addCleanup(self.src.close)
         self.stream.start_free_threaded.side_effect = self.start

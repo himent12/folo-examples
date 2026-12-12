@@ -1,23 +1,34 @@
 """Regression tests for the Riverbank starter Monk. All input goes to a recording backend."""
+
 from __future__ import annotations
 
 import math
 import threading
-from types import SimpleNamespace
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
-from PIL import Image
-
 from live_poe2_campaign import CampaignMacroBrain, build_macro_from_args
 from live_poe2_control import ControllerConfig, DesktopController
-from live_poe2_encounter import Encounter, Target, _motion, melee_command, observe, urgent_evasion
+from live_poe2_encounter import (
+    Encounter,
+    Target,
+    _motion,
+    melee_command,
+    observe,
+    urgent_evasion,
+)
 from live_poe2_hud import PolicyAudit
 from live_poe2_loop import FastControlLoop, _fresh_model
 from live_poe2_navigation import RouteNavigator
 from live_poe2_path import MapRoute, _path, clearance_in, open_detour, plan_route
-from live_poe2_vision_ui import MinimapAnalysis, detect_menu_or_dialog, scan_poe2_safety_fast
+from live_poe2_vision_ui import (
+    MinimapAnalysis,
+    detect_menu_or_dialog,
+    scan_poe2_safety_fast,
+)
+from PIL import Image
 from test_live_poe2_campaign import _FakeClock, _make_tel
 from test_live_poe2_control_and_build import DummyInputBackend
 
@@ -37,7 +48,7 @@ def beach() -> np.ndarray:
 
 def with_bar(x: int, y: int) -> np.ndarray:
     a = beach()
-    a[y:y+4, x-24:x+24] = (148, 19, 35)
+    a[y : y + 4, x - 24 : x + 24] = (148, 19, 35)
     return a
 
 
@@ -46,7 +57,7 @@ class PostCombatTests(unittest.TestCase):
         for length in (4, 8, 16):
             frame = beach()
             frame[466:468, 818:856] = (43, 22, 16)
-            frame[466:468, 818:818 + length] = (144, 26, 24)
+            frame[466:468, 818 : 818 + length] = (144, 26, 24)
             target = observe(frame, [], 1, None).target
             self.assertEqual(target.source, "health bar")
             self.assertAlmostEqual(target.xy[0], 837 / 1280)
@@ -65,7 +76,7 @@ class PostCombatTests(unittest.TestCase):
     def test_experience_gain_cancels_the_attack_and_follows_the_body(self):
         a = beach()
         a[-7:-4, 384:413] = (178, 129, 54)
-        box = dict(cx=0.56, cy=0.46, score=0.92, class_id=1)
+        box = {"cx": 0.56, "cy": 0.46, "score": 0.92, "class_id": 1}
         old = observe(a, [box], 1.0, None)
         self.assertTrue(melee_command(old, 1.01, (0.5, 0.46), None)[3])
         a[-7:-4, 413:430] = (178, 129, 54)
@@ -85,7 +96,7 @@ class PostCombatTests(unittest.TestCase):
     def test_static_proposal_and_loose_glints_do_not_provoke_an_attack(self):
         a = beach()
         a[-7:-4, 430:445] = (178, 129, 54)
-        seen = observe(a, [dict(cx=0.56, cy=0.46, score=0.41, class_id=1)], 1, None)
+        seen = observe(a, [{"cx": 0.56, "cy": 0.46, "score": 0.41, "class_id": 1}], 1, None)
         self.assertIsNone(seen.experience)
         self.assertEqual(seen.target.source, "FOLO proposal")
         self.assertIsNone(melee_command(seen, 1.1, (0.5, 0.46), None))
@@ -96,9 +107,18 @@ class PolicyAuditTests(unittest.TestCase):
         audit = PolicyAudit()
         self.assertIsNone(audit.report()["entropy_bits"])
         for action in ("Roll", "Roll", None, "Roll", "Hold", "Hold", "Hold"):
-            audit.update(dict(chosen_action_name=action or "Other", recommendation_valid=bool(action)))
-        self.assertEqual(audit.report(), dict(valid=6, invalid=1, actions={"Roll": 3, "Hold": 3},
-                                              longest_run=3, dominant_fraction=0.5, entropy_bits=1.0))
+            audit.update({"chosen_action_name": action or "Other", "recommendation_valid": bool(action)})
+        self.assertEqual(
+            audit.report(),
+            {
+                "valid": 6,
+                "invalid": 1,
+                "actions": {"Roll": 3, "Hold": 3},
+                "longest_run": 3,
+                "dominant_fraction": 0.5,
+                "entropy_bits": 1.0,
+            },
+        )
 
 
 class RiverbankMapTests(unittest.TestCase):
@@ -170,10 +190,10 @@ class RiverbankMapTests(unittest.TestCase):
     def test_lower_death_banner_needs_checkpoint_label_and_empty_life(self) -> None:
         frame = beach()
         for x in range(540, 740, 12):
-            frame[480:497, x:x+3] = (170, 20, 25)
+            frame[480:497, x : x + 3] = (170, 20, 25)
         self.assertFalse(scan_poe2_safety_fast(frame)[0])
         for x in range(576, 737, 18):
-            frame[529:543, x:x+3] = (200, 178, 123)
+            frame[529:543, x : x + 3] = (200, 178, 123)
         self.assertEqual(scan_poe2_safety_fast(frame)[:2], (True, (0.512, 0.744)))
         frame[600:690, 51:92] = (147, 5, 15)
         self.assertFalse(scan_poe2_safety_fast(frame)[0])
@@ -183,7 +203,7 @@ class RiverbankMapTests(unittest.TestCase):
         frame[140:446, 528:750] = (27, 18, 10)
         self.assertFalse(scan_poe2_safety_fast(frame)[2])
         for y in range(174, 430, 30):
-            frame[y:y+7, 532:736] = (98, 80, 34)
+            frame[y : y + 7, 532:736] = (98, 80, 34)
         self.assertTrue(scan_poe2_safety_fast(frame)[2])
 
     def test_dark_blue_ground_is_not_an_inventory(self) -> None:
@@ -200,7 +220,9 @@ class StarterMonkTests(unittest.TestCase):
         self.brain = CampaignMacroBrain(step_id="a1_riverbank", clock=self.clock, starter_monk=True)
 
     def test_launcher_build_activates_tracker_and_map_loss_releases(self) -> None:
-        args = SimpleNamespace(campaign_step="a1_riverbank", build="ice_strike_monk", move_style="wasd", video="replay")
+        args = SimpleNamespace(
+            campaign_step="a1_riverbank", build="ice_strike_monk", move_style="wasd", video="replay"
+        )
         brain = build_macro_from_args(args, clock=self.clock)
         self.assertTrue(brain.starter_monk)
         out = brain.apply(beach(), _make_tel())
@@ -212,7 +234,7 @@ class StarterMonkTests(unittest.TestCase):
         self.assertFalse(any(out["control"]["buttons"].values()))
 
     def test_proposals_need_nearby_motion_and_never_become_raw_threats(self) -> None:
-        weak = dict(class_id=1, cx=0.56, cy=0.46, score=0.20)
+        weak = {"class_id": 1, "cx": 0.56, "cy": 0.46, "score": 0.20}
         first = self.brain.prepare_scan(beach(), enemy_proposals=[weak, dict(weak, score=0.9)])
         first_out, _ = self.brain.commit_scan_and_decide(first, _make_tel())
         self.assertEqual(first_out["macro"]["state"], "EXPLORE")
@@ -225,7 +247,7 @@ class StarterMonkTests(unittest.TestCase):
         self.assertNotIn(weak, out["cur_boxes"])
 
     def test_player_motion_beside_a_faint_box_does_not_start_melee(self) -> None:
-        weak = dict(class_id=1, cx=0.455, cy=0.46, score=0.18)
+        weak = {"class_id": 1, "cx": 0.455, "cy": 0.46, "score": 0.18}
         self.brain.apply(beach(), _make_tel())
         self.clock.advance(0.15)
         with mock.patch("live_poe2_encounter._motion", return_value=((0, 0), ((0.482, 0.46),))):
@@ -234,7 +256,16 @@ class StarterMonkTests(unittest.TestCase):
         self.assertFalse(out["control"]["buttons"]["primary_attack"])
 
     def test_low_life_alone_heals_once_and_does_not_claim_combat(self) -> None:
-        for hp, expected in ((0.54, True), (0.54, False), (0.54, False), (0.89, False), (0.62, True)):
+        for hp, expected in (
+            (0.54, True),
+            (0.54, False),
+            (0.54, False),
+            (0.89, False),
+            (0.62, False),
+            (0.62, False),
+            (0.62, False),
+            (0.62, True),
+        ):
             out = self.brain.apply(beach(), _make_tel(hp_pct=hp))
             self.assertEqual(out["macro"]["state"], "EXPLORE")
             self.assertEqual(out["control"]["buttons"]["life_flask"], expected)
@@ -267,7 +298,9 @@ class StarterMonkTests(unittest.TestCase):
         near = self.brain.apply(with_bar(692, 274), tel)
         self.assertEqual(near["cur_boxes"][0]["source"], "health bar")
         self.assertAlmostEqual(near["control"]["aim_x"], 692 / 1280, delta=0.01)
-        self.assertEqual([k for k, pressed in near["control"]["buttons"].items() if pressed], ["primary_attack"])
+        self.assertEqual(
+            [k for k, pressed in near["control"]["buttons"].items() if pressed], ["primary_attack"]
+        )
         self.clock.advance(0.13)
         self.assertTrue(self.brain.apply(beach(), tel)["control"]["buttons"]["primary_attack"])
         self.clock.advance(0.15)
@@ -313,19 +346,19 @@ class StarterMonkTests(unittest.TestCase):
         a = with_bar(640, 244)
         a[248:255, 616:664] = (24, 32, 180)
         a[90:95, 32:96] = a[650:664, 240:314] = (189, 25, 35)
-        ui = [dict(class_id=1, cx=0.895, cy=0.183, score=0.87)]
+        ui = [{"class_id": 1, "cx": 0.895, "cy": 0.183, "score": 0.87}]
         self.assertIsNone(observe(a, ui, 0, None).target)
 
     def test_real_hazard_can_preempt_melee_but_not_a_dodge_without_evidence(self) -> None:
         tel = _make_tel(risk=0.85, control={"buttons": {"dodge_roll": True}})
         self.assertFalse(urgent_evasion(tel, None))
-        tel["cur_boxes"] = [dict(class_id=2, score=0.75, cx=0.51, cy=0.47, w=0.26)]
+        tel["cur_boxes"] = [{"class_id": 2, "score": 0.75, "cx": 0.51, "cy": 0.47, "w": 0.26}]
         self.assertTrue(urgent_evasion(tel, None))
         self.assertEqual(self.brain.apply(with_bar(690, 274), tel)["control"], tel["control"])
 
     def test_small_thunder_scorch_does_not_override_timed_boss_dodge(self) -> None:
         tel = _make_tel(risk=0.85, control={"buttons": {"dodge_roll": True}})
-        b = dict(class_id=2, score=0.74, cx=0.38, cy=0.44, w=0.07, h=0.08)
+        b = {"class_id": 2, "score": 0.74, "cx": 0.38, "cy": 0.44, "w": 0.07, "h": 0.08}
         tel["cur_boxes"] = [b]
         boss = Encounter(0, np.zeros((1, 1)), (), None, 0, 1.78, boss_active=True, thunder_frames=2)
         self.assertFalse(urgent_evasion(tel, boss))
@@ -383,8 +416,16 @@ class StarterMonkTests(unittest.TestCase):
         backend = DummyInputBackend()
         controller = DesktopController(ControllerConfig(enable_control=True), backend=backend)
         controller.set_armed(True)
-        loop = FastControlLoop(Source, Client(), controller, model_hz=60, mode="reflex", horizon=2,
-                               sample_steps=1, want_imagined_rgb=True)
+        loop = FastControlLoop(
+            Source,
+            Client(),
+            controller,
+            model_hz=60,
+            mode="reflex",
+            horizon=2,
+            sample_steps=1,
+            want_imagined_rgb=True,
+        )
         try:
             self.assertTrue(published.wait(timeout=1))
             self.assertTrue(all(x is not None for x in loop.snapshot()[:4]))
@@ -392,10 +433,58 @@ class StarterMonkTests(unittest.TestCase):
             interrupt.set()
             self.assertTrue(cleared.wait(timeout=1))
             self.assertIn(("key", ("d", False)), backend.events)
-            self.assertEqual(loop.snapshot(), (None, None, None, None, None, 0.0, "Waiting for a fresh frame", False))
+            self.assertEqual(
+                loop.snapshot(), (None, None, None, None, None, 0.0, "Waiting for a fresh frame", False)
+            )
         finally:
             interrupt.set()
             loop.stop()
+
+    def test_synchronous_inference_drops_expired_frame(self) -> None:
+        clock = _FakeClock()
+        frame = Image.fromarray(beach())
+        checked, finish = threading.Event(), threading.Event()
+
+        class Source:
+            status_note = "live"
+            count = 0
+
+            def read_frame(self):
+                self.count += 1
+                if self.count == 2:
+                    checked.set()
+                    finish.wait(timeout=2)
+                return frame
+
+            def close(self):
+                pass
+
+        class Client:
+            def infer(self, frame, **kwargs):
+                clock.advance(0.2)
+                return _make_tel(), None
+
+        backend = DummyInputBackend()
+        controller = DesktopController(ControllerConfig(enable_control=True), backend=backend, clock=clock)
+        controller.set_armed(True)
+        with mock.patch("live_poe2_loop.time.perf_counter", clock):
+            loop = FastControlLoop(
+                Source,
+                Client(),
+                controller,
+                model_hz=0,
+                mode="reflex",
+                horizon=2,
+                sample_steps=1,
+                want_imagined_rgb=False,
+            )
+            try:
+                self.assertTrue(checked.wait(timeout=1), loop.snapshot()[4])
+                self.assertIn("expired", loop.snapshot()[6])
+                self.assertFalse(backend.events)
+            finally:
+                finish.set()
+                loop.stop()
 
     def test_slow_inference_never_blocks_menu_release(self) -> None:
         started, finish = threading.Event(), threading.Event()
@@ -427,8 +516,17 @@ class StarterMonkTests(unittest.TestCase):
 
         controller = DesktopController(ControllerConfig(enable_control=True), backend=Backend())
         controller.set_armed(True)
-        loop = FastControlLoop(Source, Client(), controller, model_hz=60, mode="hybrid", horizon=2, sample_steps=1,
-                               want_imagined_rgb=False, macro=self.brain)
+        loop = FastControlLoop(
+            Source,
+            Client(),
+            controller,
+            model_hz=60,
+            mode="hybrid",
+            horizon=2,
+            sample_steps=1,
+            want_imagined_rgb=False,
+            macro=self.brain,
+        )
         try:
             self.assertTrue(started.wait(timeout=1))
             self.assertTrue(pressed.wait(timeout=1), loop.snapshot()[4])
@@ -441,7 +539,7 @@ class StarterMonkTests(unittest.TestCase):
     def test_fresh_model_uses_current_hp_and_never_replays_stale_inputs(self) -> None:
         worker = mock.Mock()
         worker.snapshot.return_value = (dict(_make_tel(), captured_at=1.0), None, None, None, 0)
-        kwargs = dict(hp_pct=0.52, mana_pct=0.92)
+        kwargs = {"hp_pct": 0.52, "mana_pct": 0.92}
         with mock.patch("live_poe2_loop.time.perf_counter", return_value=1.08):
             fresh, _ = _fresh_model(worker, Image.new("RGB", (8, 8)), kwargs, 1.07, True)
         self.assertEqual(fresh["hp_pct"], 0.52)

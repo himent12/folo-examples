@@ -29,6 +29,9 @@ from typing import Any, Protocol
 
 from live_poe2_motion import CursorGlide, Point, Rect, glide_mode
 
+# The capture loop and cursor worker must honor the same original capture deadline.
+MAX_INPUT_AGE_S = 0.15
+
 # Standard IBM PC Set-1 hardware scan codes (used with KEYEVENTF_SCANCODE in Win32 SendInput).
 SCAN_CODES: dict[str, int] = {
     "esc": 0x01,
@@ -323,7 +326,7 @@ class DesktopController:
         config: ControllerConfig | None = None,
         *,
         backend: InputBackend | None = None,
-        clock: Any = time.monotonic,
+        clock: Any = time.perf_counter,
     ) -> None:
         self.cfg = config if config is not None else ControllerConfig()
         if self.cfg.move_style not in ("wasd", "click"):
@@ -349,6 +352,7 @@ class DesktopController:
         self._last_trigger: dict[str, float] = {}
         self._last_sent_cursor: tuple[int, int] | None = None
         self._glide: CursorGlide | None = None
+        self._input_until: float | None = None
         self._stop_glide = threading.Event()
         self._glide_thread: threading.Thread | None = None
         self._takeover_until: float = 0.0
@@ -386,6 +390,15 @@ class DesktopController:
         """Allow preview simulations, and count live travel only when the dispatch gate is open."""
         with self._lock:
             return not self.enabled or (self.armed and self._status in ("ARMED [F8]", "MACRO PAUSED"))
+
+    @property
+    def flask_ready(self) -> bool | None:
+        """Expose the actual tap cooldown to the campaign. Preview runs simulate their own taps."""
+        with self._lock:
+            if not self.enabled:
+                return None
+            last = self._last_trigger.get("life_flask")
+            return self.armed and (last is None or self._clock() - last >= self.cfg.flask_cooldown_s)
 
     def set_armed(self, on: bool) -> None:
         with self._lock:
@@ -440,6 +453,9 @@ class DesktopController:
                     self._status = "RELEASE RETRY"
 
     def _set_bind(self, bind_val: str, down: bool) -> bool:
+        # A backend call for another bind can stall in the middle of a dispatch.
+        if down and (self._input_until is None or self._expired()):
+            return False
         b = bind_val.strip()
         if not b:
             return True
@@ -496,6 +512,8 @@ class DesktopController:
             self._tap_until.clear()
             self._last_sent_cursor = None
             self._glide = None
+            if all_ok:
+                self._input_until = None
         return all_ok
 
     def close(self) -> None:
@@ -553,27 +571,42 @@ class DesktopController:
             self._last_sent_cursor = cur_pos
         return True
 
+    def _expired(self) -> bool:
+        """Release even a stationary click or key hold while capture or inference stalls."""
+        if self._input_until is not None and self._clock() >= self._input_until:
+            self._status = "ARMED · WAIT" if self.release_all() else "RELEASE RETRY"
+            return True
+        return False
+
     def _step_glide(self) -> None:
-        """Interpolate only a recent, still-authorized destination. Never press a key or button here."""
+        """Watch every active dispatch, including clicks that need no intermediate cursor samples."""
         with self._lock:
-            glide = self._glide
-            if glide is None or not self.armed:
+            if self._input_until is None:
                 return
             self.poll_global_hotkeys()
-            if self._glide is not glide or not self.armed:
+            if not self.armed or self._input_until is None or self._expired():
                 return
             now = float(self._clock())
             focused = self._focused_cursor(now)
-            if focused is None:
+            if focused is None or self._expired():
                 return
             rect, cur_pos = focused
-            if rect != glide.rect or now - glide.updated > 0.15:
+            glide = self._glide
+            if glide is None:
+                return
+            if rect != glide.rect:
                 self._status = "ARMED · WAIT" if self.release_all() else "RELEASE RETRY"
                 return
             self._move(glide.step(now), cur_pos)
 
     def _run_glide(self) -> None:
-        while not self._stop_glide.wait(1.0 / 120.0):
+        while True:
+            deadline = self._input_until
+            interval = 1.0 / 120.0
+            if deadline is not None:
+                interval = max(0.0005, min(interval, deadline - self._clock()))
+            if self._stop_glide.wait(interval):
+                return
             try:
                 self._step_glide()
             except Exception:
@@ -585,13 +618,9 @@ class DesktopController:
         if mode is None:
             self._glide = None
             return self._move(target, cur_pos, exact=True)
-        if self._glide is None or self._glide.rect != rect or now - self._glide.updated > 0.15:
+        if self._glide is None or self._glide.rect != rect or now - self._glide.updated > MAX_INPUT_AGE_S:
             self._glide = CursorGlide(cur_pos, rect, now)
         self._glide.aim(target, mode, now)
-        # Only physical Win32 output needs a separate cadence. Test backends use the injected clock.
-        if self._uses_global_hotkeys and self._glide_thread is None:
-            self._glide_thread = threading.Thread(target=self._run_glide, name="folo-cursor", daemon=True)
-            self._glide_thread.start()
         return self._move(self._glide.step(now), cur_pos)
 
     def display_telemetry(self, tel: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -605,7 +634,7 @@ class DesktopController:
             return dict(tel, control=ctrl)
 
     def apply(self, tel: dict[str, Any] | None) -> str:
-        """Apply one 60 Hz telemetry/control tick safely; returns the live controller status label."""
+        """Apply a tick. Live telemetry carries the oldest capture timestamp on the controller clock."""
         with self._lock:
             now = float(self._clock())
             self.poll_global_hotkeys()
@@ -640,13 +669,21 @@ class DesktopController:
                 self._status = "MACRO PAUSED" if ok else "RELEASE RETRY"
                 return self._status
 
+            stamp = tel.get("captured_at", now)
+            if not isinstance(stamp, (float, int)) or not 0 <= self._clock() - stamp < MAX_INPUT_AGE_S:
+                self._status = "ARMED · WAIT" if self.release_all() else "RELEASE RETRY"
+                return self._status
+            self._input_until = stamp + MAX_INPUT_AGE_S
+            if self._uses_global_hotkeys and self._glide_thread is None:
+                self._glide_thread = threading.Thread(target=self._run_glide, name="folo-cursor", daemon=True)
+                self._glide_thread.start()
             buttons = ctrl.get("buttons") if isinstance(ctrl.get("buttons"), dict) else {}
             rx, ry, rw, rh = rect
             aim_x = _unit(ctrl.get("aim_x"), 0.5)
             aim_y = _unit(ctrl.get("aim_y"), 0.46)
             tx = int(round(rx + aim_x * max(0, rw - 1)))
             ty = int(round(ry + aim_y * max(0, rh - 1)))
-            if not self._aim(ctrl, now, rect, cur_pos, (tx, ty)):
+            if self._expired() or not self._aim(ctrl, now, rect, cur_pos, (tx, ty)) or self._expired():
                 return self._status
 
             kb = self.cfg.keybinds
@@ -703,6 +740,8 @@ class DesktopController:
                 elif active_tap:
                     self._set_bind(bind_val, True)
 
+            if self._input_until is None or self._expired():
+                return self._status
             self._status = "ARMED [F8]" if release_ok else "RELEASE RETRY"
             return self._status
 

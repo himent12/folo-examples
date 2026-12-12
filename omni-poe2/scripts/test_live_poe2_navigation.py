@@ -4,17 +4,17 @@ from __future__ import annotations
 
 import math
 import unittest
+from itertools import pairwise
 from unittest import mock
 
-import numpy as np
-from PIL import Image
-
 import live_poe2_capture as capture
+import numpy as np
 from live_poe2_campaign import CampaignMacroBrain
 from live_poe2_control import ControllerConfig, DesktopController
 from live_poe2_motion import CursorGlide
 from live_poe2_navigation import PreparedScan, RouteNavigator, measure_travel
 from live_poe2_vision_ui import MinimapAnalysis, UiFrameScan
+from PIL import Image
 from test_live_poe2_campaign import _FakeClock, _make_tel
 from test_live_poe2_control_and_build import DummyInputBackend
 
@@ -36,14 +36,18 @@ class TestRiverbank(unittest.TestCase):
         for i in range(32):
             angle = i * math.pi / 4
             scan = UiFrameScan(minimap=_map(math.cos(angle), math.sin(angle)))
-            out, _ = brain.commit_scan_and_decide(PreparedScan(0, scan, clock(), np.zeros((1, 1))), _make_tel(), obs_flow_speed=0.2)
+            out, _ = brain.commit_scan_and_decide(
+                PreparedScan(0, scan, clock(), np.zeros((1, 1))), _make_tel(), obs_flow_speed=0.2
+            )
             buttons = out["control"]["buttons"]
             self.assertTrue(buttons["move_w"] and buttons["move_d"])
             self.assertFalse(buttons["move_a"] or buttons["move_s"])
             clock.advance(0.25)
         for _ in range(2):
             scan = UiFrameScan(minimap=_map(1, 0))
-            out, _ = brain.commit_scan_and_decide(PreparedScan(0, scan, clock(), np.zeros((1, 1))), _make_tel(), obs_flow_speed=0.2)
+            out, _ = brain.commit_scan_and_decide(
+                PreparedScan(0, scan, clock(), np.zeros((1, 1))), _make_tel(), obs_flow_speed=0.2
+            )
             clock.advance(0.25)
         self.assertFalse(out["control"]["buttons"]["move_w"])
         self.assertTrue(out["control"]["buttons"]["move_d"])
@@ -137,8 +141,12 @@ class TestRiverbank(unittest.TestCase):
             src = capture.ScreenCaptureSource(window="POE", compact=True)
         img = Image.new("RGB", (3840, 2160), (12, 20, 25))
         img.paste((255, 0, 0), (3834, 2154, 3840, 2160))
-        with mock.patch.object(capture, "find_window_client_rect_with_hwnd", return_value=(42, (0, 0, 3840, 2160))), \
-             mock.patch.object(src, "_grab", return_value=img):
+        with (
+            mock.patch.object(
+                capture, "find_window_client_rect_with_hwnd", return_value=(42, (0, 0, 3840, 2160))
+            ),
+            mock.patch.object(src, "_grab", return_value=img),
+        ):
             frame = src.read_frame()
             self.assertEqual(frame.size, (1280, 720))
             self.assertEqual(frame.getpixel((1279, 719)), (255, 0, 0))
@@ -153,7 +161,9 @@ class TestCursorMovement(unittest.TestCase):
     def _new_controller(self) -> None:
         self.clock = _FakeClock()
         self.backend = DummyInputBackend()
-        self.controller = DesktopController(ControllerConfig(enable_control=True), backend=self.backend, clock=self.clock)
+        self.controller = DesktopController(
+            ControllerConfig(enable_control=True), backend=self.backend, clock=self.clock
+        )
         self.addCleanup(self.controller.close)
         self.controller.set_armed(True)
         self.tel = CampaignMacroBrain(clock=self.clock).decide(_make_tel())
@@ -188,12 +198,34 @@ class TestCursorMovement(unittest.TestCase):
                 t = i / hz
                 glide.aim((940 if i % 2 == 0 else 943, 360), "travel", t)
                 points.append(glide.step(t))
-            steps = [b[0] - a[0] for a, b in zip(points, points[1:])]
+            steps = [b[0] - a[0] for a, b in pairwise(points)]
             self.assertGreater(max(steps), steps[0])
             self.assertLessEqual(max(steps), math.ceil(1.35 * 1280 / hz) + 1 if hz <= 120 else 8)
             self.assertGreaterEqual(min(steps), 0)
             self.assertEqual(points[-1], (940, 360))
-            self.assertEqual(sum(steps[-hz // 4:]), 0)
+            self.assertEqual(sum(steps[-hz // 4 :]), 0)
+
+    def test_plate_press_finishes_even_inside_the_cursor_deadzone(self) -> None:
+        for width, height in ((1280, 720), (1920, 1080), (2560, 1440)):
+            with self.subTest(height=height):
+                self.controller.close()
+                self._new_controller()
+                self.backend.focused_rect = 0, 0, width, height
+                cx, cy = width // 2, height // 2
+                self.backend.cursor = cx, cy
+                # 3.606 px exceeds the 720p interaction tolerance but fits within the 4px deadzone.
+                aim = {
+                    "aim_x": (cx + 3) / (width - 1),
+                    "aim_y": (cy + 2) / (height - 1),
+                    "cursor_mode": "nav_plate",
+                }
+                self.controller.apply(_make_tel(control=dict(aim, buttons={})))
+                self.assertIsNotNone(self.controller._glide)
+                self.clock.advance(0.02)
+                self.controller.apply(_make_tel(control=dict(aim, buttons={"primary_attack": True})))
+                self.assertEqual(self.backend.cursor, (cx + 3, cy + 2))
+                self.assertIn(("mouse", ("LMB", True)), self.backend.events)
+                self.assertIsNone(self.controller._glide)
 
     def test_glide_matches_hud_and_cancels_on_precision_click(self) -> None:
         self.controller.apply(self.tel)
@@ -205,10 +237,17 @@ class TestCursorMovement(unittest.TestCase):
         view = self.controller.display_telemetry(self.tel)
         self.assertAlmostEqual(view["control"]["aim_x"], (self.backend.cursor[0] - 100) / 1279)
         self.assertNotEqual(view["control"]["aim_x"], self.tel["control"]["aim_x"])
-        self.controller.apply(_make_tel(control={
-            "cursor_mode": "nav_exit", "interact": True, "aim_x": 0.25, "aim_y": 0.75,
-            "buttons": {"primary_attack": True},
-        }))
+        self.controller.apply(
+            _make_tel(
+                control={
+                    "cursor_mode": "nav_exit",
+                    "interact": True,
+                    "aim_x": 0.25,
+                    "aim_y": 0.75,
+                    "buttons": {"primary_attack": True},
+                }
+            )
+        )
         self.assertEqual(self.backend.cursor, (420, 589))
         self.assertIn(("mouse", ("LMB", True)), self.backend.events)
         self.backend.events.clear()
@@ -245,6 +284,35 @@ class TestCursorMovement(unittest.TestCase):
                 self.assertFalse(self.controller._held_mouse)
                 self.assertFalse(any(kind == "move" for kind, _ in self.backend.events))
                 self.assertIsNone(self.controller._glide)
+
+    def test_watchdog_uses_capture_time_for_glides_clicks_and_stationary_holds(self) -> None:
+        for mode in ("glide", "click", "direct"):
+            with self.subTest(mode=mode):
+                self.controller.close()
+                self._new_controller()
+                self.controller.cfg.move_style = "click" if mode == "click" else "wasd"
+                tel = self.tel if mode == "glide" else _make_tel()
+                stamp = self.clock()
+                self.clock.advance(0.149)
+                self.controller.apply(dict(tel, captured_at=stamp))
+                self.assertTrue(self.controller._held_mouse or self.controller._held_keys)
+                self.assertEqual(self.controller._glide is not None, mode == "glide")
+                self.backend.events.clear()
+                self.clock.advance(0.002)
+                self.controller._step_glide()
+                self.assertFalse(self.controller._held_mouse or self.controller._held_keys)
+                self.assertIsNone(self.controller._glide)
+                self.assertFalse(any(evt == "move" for evt, _ in self.backend.events))
+                # Reusing that same model result may never renew its deadline.
+                self.backend.events.clear()
+                self.assertEqual(self.controller.apply(dict(tel, captured_at=stamp)), "ARMED · WAIT")
+                self.assertFalse(self.backend.events)
+
+    def test_expiry_during_dispatch_never_starts_a_late_click(self) -> None:
+        with mock.patch.object(self.backend, "move_mouse_abs", side_effect=lambda *_: self.clock.advance(0.01)):
+            self.controller.apply(dict(_make_tel(), captured_at=self.clock() - 0.145))
+        self.assertFalse(self.backend.events)
+        self.assertIsNone(self.controller._input_until)
 
     def test_failed_cursor_move_does_not_click_at_previous_location(self) -> None:
         with mock.patch.object(self.backend, "move_mouse_abs", return_value=False):
