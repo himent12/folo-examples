@@ -25,6 +25,8 @@ from test_live_poe2_control_and_build import DummyInputBackend
 def beach() -> np.ndarray:
     """Dark ground with a corner map that only opens to the south."""
     a = np.full((720, 1280, 3), (13, 27, 42), dtype=np.uint8)
+    # Keep the mana orb present even in empty-life checkpoint fixtures.
+    a[600:680, 1150:1225] = (24, 40, 172)
     a[93:98, 1184:1187] = (190, 119, 30)
     wall = (90, 91, 111)
     a[74:76, 1164:1207] = wall
@@ -37,6 +39,56 @@ def with_bar(x: int, y: int) -> np.ndarray:
     a = beach()
     a[y:y+4, x-24:x+24] = (148, 19, 35)
     return a
+
+
+class PostCombatTests(unittest.TestCase):
+    def test_nearly_empty_bar_keeps_body_center_below_the_full_rail(self):
+        for length in (4, 8, 16):
+            frame = beach()
+            frame[466:468, 818:856] = (43, 22, 16)
+            frame[466:468, 818:818 + length] = (144, 26, 24)
+            target = observe(frame, [], 1, None).target
+            self.assertEqual(target.source, "health bar")
+            self.assertAlmostEqual(target.xy[0], 837 / 1280)
+            self.assertAlmostEqual(target.xy[1], 520 / 720)
+        # Amber text with a brown backing, an isolated red streak and
+        # a bright torch do not qualify as a wounded target.
+        frame[466:468, 818:834] = (132, 82, 78)
+        self.assertIsNone(observe(frame, [], 1, None).target)
+        frame[466:468, 818:834] = (144, 26, 24)
+        frame[466:468, 834:856] = (12, 8, 9)
+        self.assertIsNone(observe(frame, [], 1, None).target)
+        frame[466:468, 834:856] = (43, 22, 16)
+        frame[460:474, 818:834] = (145, 26, 24)
+        self.assertIsNone(observe(frame, [], 1, None).target)
+
+    def test_experience_gain_cancels_the_attack_and_follows_the_body(self):
+        a = beach()
+        a[-7:-4, 384:413] = (178, 129, 54)
+        box = dict(cx=0.56, cy=0.46, score=0.92, class_id=1)
+        old = observe(a, [box], 1.0, None)
+        self.assertTrue(melee_command(old, 1.01, (0.5, 0.46), None)[3])
+        a[-7:-4, 413:430] = (178, 129, 54)
+        with mock.patch("live_poe2_encounter._motion", return_value=((0.0, 0.0), ((0.56, 0.46),))):
+            shot = observe(a, [box], 1.1, old)
+        self.assertEqual(shot.last_kill, 1.1)
+        self.assertIsNone(melee_command(shot, 1.12, (0.5, 0.46), None))
+        with mock.patch("live_poe2_encounter._motion", return_value=((0.07, 0.0), ())):
+            moved = observe(a, [dict(box, cx=0.63)], 1.2, shot)
+        self.assertIsNone(moved.target)
+        self.assertAlmostEqual(moved.fallen[0], 0.63)
+        # A second, live enemy's bar remains actionable over the same spot.
+        a[279:283, 783:831] = (148, 19, 35)
+        new = observe(a, [dict(box, cx=0.63)], 1.3, moved)
+        self.assertEqual(new.target.source, "health bar")
+
+    def test_static_proposal_and_loose_glints_do_not_provoke_an_attack(self):
+        a = beach()
+        a[-7:-4, 430:445] = (178, 129, 54)
+        seen = observe(a, [dict(cx=0.56, cy=0.46, score=0.41, class_id=1)], 1, None)
+        self.assertIsNone(seen.experience)
+        self.assertEqual(seen.target.source, "FOLO proposal")
+        self.assertIsNone(melee_command(seen, 1.1, (0.5, 0.46), None))
 
 
 class PolicyAuditTests(unittest.TestCase):
@@ -172,6 +224,15 @@ class StarterMonkTests(unittest.TestCase):
         self.assertTrue(out["control"]["buttons"]["primary_attack"])
         self.assertNotIn(weak, out["cur_boxes"])
 
+    def test_player_motion_beside_a_faint_box_does_not_start_melee(self) -> None:
+        weak = dict(class_id=1, cx=0.455, cy=0.46, score=0.18)
+        self.brain.apply(beach(), _make_tel())
+        self.clock.advance(0.15)
+        with mock.patch("live_poe2_encounter._motion", return_value=((0, 0), ((0.482, 0.46),))):
+            pending = self.brain.prepare_scan(beach(), enemy_proposals=[weak])
+        out, _ = self.brain.commit_scan_and_decide(pending, _make_tel())
+        self.assertFalse(out["control"]["buttons"]["primary_attack"])
+
     def test_low_life_alone_heals_once_and_does_not_claim_combat(self) -> None:
         for hp, expected in ((0.54, True), (0.54, False), (0.54, False), (0.89, False), (0.62, True)):
             out = self.brain.apply(beach(), _make_tel(hp_pct=hp))
@@ -233,6 +294,19 @@ class StarterMonkTests(unittest.TestCase):
         _, motion = _motion(moved, first)
         self.assertTrue(any(math.dist(point, (0.65, 0.48)) < 0.03 for point in motion))
 
+    def test_an_enemy_box_on_the_glowing_monk_cannot_start_a_swing(self) -> None:
+        pulse = beach()
+        pulse[280:330, 621:658] = (211, 50, 108)
+        false = {"cx": 0.5, "cy": 0.398, "score": 0.86, "class_id": 1}
+        first = observe(pulse, [false], 0.0, None)
+        self.assertIsNone(melee_command(first, 0.0, (0.50, 0.46), None))
+        delayed = observe(beach(), [false], 0.14, first)
+        self.assertIsNone(melee_command(delayed, 0.14, (0.50, 0.46), None))
+        real = observe(with_bar(691, 272), [false], 0.20, delayed)
+        self.assertEqual(real.target.source, "health bar")
+        self.assertTrue(melee_command(real, 0.20, (0.50, 0.46), None)[3])
+        self.assertIsNotNone(observe(beach(), [false], 0.42, real).target)
+
     def test_motion_and_ui_alone_never_authorize_a_swing(self) -> None:
         e = Encounter(0, np.zeros((1, 1)), (), Target((0.55, 0.48), "approaching motion", 0.56), 0, 1.78)
         self.assertIsNone(melee_command(e, 0, (0.5, 0.46), None))
@@ -248,6 +322,18 @@ class StarterMonkTests(unittest.TestCase):
         tel["cur_boxes"] = [dict(class_id=2, score=0.75, cx=0.51, cy=0.47, w=0.26)]
         self.assertTrue(urgent_evasion(tel, None))
         self.assertEqual(self.brain.apply(with_bar(690, 274), tel)["control"], tel["control"])
+
+    def test_small_thunder_scorch_does_not_override_timed_boss_dodge(self) -> None:
+        tel = _make_tel(risk=0.85, control={"buttons": {"dodge_roll": True}})
+        b = dict(class_id=2, score=0.74, cx=0.38, cy=0.44, w=0.07, h=0.08)
+        tel["cur_boxes"] = [b]
+        boss = Encounter(0, np.zeros((1, 1)), (), None, 0, 1.78, boss_active=True, thunder_frames=2)
+        self.assertFalse(urgent_evasion(tel, boss))
+        self.assertTrue(urgent_evasion(tel, None))
+        tel["cur_boxes"].append(dict(b, class_id=3))
+        self.assertTrue(urgent_evasion(tel, boss))
+        tel["cur_boxes"] = [dict(b, w=0.20)]
+        self.assertTrue(urgent_evasion(tel, boss))
 
     def test_glide_reaches_target_before_mouse_down_and_releases_on_menu(self) -> None:
         backend = DummyInputBackend()

@@ -1,0 +1,210 @@
+"""Screen-only motion checks for stationary scenery, corpses and live re-entry."""
+
+import unittest
+from dataclasses import replace
+
+import numpy as np
+from live_poe2_encounter import Encounter, Target, melee_command
+from live_poe2_rigidity import SceneHistory
+
+
+class RigidityTests(unittest.TestCase):
+    def setUp(self):
+        self.pos = (0.55, 0.45)
+        self.aspect = 16 / 9
+        self.gray = np.random.default_rng(7).integers(12, 90, (180, 320), dtype=np.int16)
+
+    def test_first_weak_box_in_nearby_motion_only_prompts_inspection(self):
+        from unittest.mock import patch
+
+        from live_poe2_encounter import observe
+
+        rng = np.random.default_rng(51)
+
+        def frame():
+            return np.repeat(rng.integers(12, 90, (360, 640, 1), dtype=np.uint8), 3, axis=2)
+
+        blank = observe(frame(), [], 0.0, None)
+        weak = {"class_id": 1, "cx": 0.55, "cy": 0.45, "score": 0.34}
+        with patch("live_poe2_encounter._motion", return_value=((0, 0), (self.pos,))):
+            prop = observe(frame(), [weak], 0.14, blank)
+            self.assertEqual(prop.target.source, "FOLO proposal")
+            self.assertIsNone(melee_command(prop, prop.time, (0.5, 0.45), None))
+            self.assertFalse(prop.pack)
+            self.assertEqual(observe(frame(), [dict(weak, score=0.71)], 0.14, blank).target.source, "FOLO")
+            self.assertEqual(observe(frame(), [weak], 0.14, blank, boss_active=True).target.source, "FOLO")
+            self.assertEqual(observe(frame(), [weak], 0.44, prop).target.source, "FOLO proposal")
+
+        # The same world location moved across the hero. A new prop at
+        # the old screen position must not inherit its confirmation.
+        new_pos = (0.45, 0.45)
+        with patch("live_poe2_encounter._motion", return_value=((-0.10, 0), (new_pos, self.pos))):
+            self.assertEqual(observe(frame(), [weak], 0.28, prop).target.source, "FOLO proposal")
+            live = observe(frame(), [dict(weak, cx=new_pos[0])], 0.28, prop)
+            self.assertEqual(live.target.source, "FOLO")
+            self.assertTrue(melee_command(live, live.time, (0.5, 0.45), None)[3])
+
+    def test_failed_hover_is_local_camera_relative_and_expires(self):
+        history = SceneHistory().step(self.gray, 1, (0, 0), self.aspect, None, ()).inspected(self.pos)
+        self.assertFalse(history.stationary(self.pos, self.aspect))
+        step = (-0.045, 0.03)
+        moved = (self.pos[0] + step[0], self.pos[1] + step[1])
+        history = history.step(self.gray, 1.14, step, self.aspect, None, ()).inspected(moved)
+        self.assertTrue(history.stationary(moved, self.aspect))
+        self.assertFalse(history.stationary(self.pos, self.aspect))
+        live = history.step(self.gray, 1.28, (0, 0), self.aspect, None, (moved,))
+        self.assertFalse(live.stationary(moved, self.aspect))
+        expired = history.step(self.gray, 7.2, (0, 0), self.aspect, None, ())
+        self.assertFalse(expired.stationary(moved, self.aspect))
+        # Discarding speculative scans cannot mutate the committed history.
+        self.assertTrue(history.stationary(moved, self.aspect))
+
+    def test_fallen_target_can_be_inspected_without_reversing_the_route(self):
+        from live_poe2_encounter import observe
+
+        frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 4, 0), 4, 1)
+        rgb = np.repeat(frame[:, :, None], 3, axis=2)
+        candidate = {"class_id": 1, "cx": 0.575, "cy": 0.45, "score": 0.96, "h": 0.12}
+        previous = None
+        for i in range(8):
+            previous = observe(rgb, [candidate], i * 0.14, previous)
+        self.assertEqual(previous.target.source, "FOLO proposal")
+        self.assertFalse(previous.pack)
+        self.assertIsNone(melee_command(previous, previous.time, (0.5, 0.45), None))
+        other = dict(candidate, cx=0.40)
+        current = observe(rgb, [candidate, other], 8 * 0.14, previous)
+        self.assertEqual(current.target.xy, (0.40, 0.45))
+        self.assertEqual(current.target.source, "FOLO")
+
+    def test_rising_confidence_on_an_inspected_static_patch(self):
+        from live_poe2_encounter import observe
+
+        frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 4, 0), 4, 1)
+        rgb = np.repeat(frame[:, :, None], 3, axis=2)
+        candidate = {"class_id": 1, "cx": 0.575, "cy": 0.45, "score": 0.37, "h": 0.12}
+        proposal = observe(rgb, [candidate], 0, None)
+        self.assertEqual(proposal.target.source, "FOLO proposal")
+        strong = dict(candidate, score=0.72)
+        result = observe(rgb, [strong], 0.15, proposal)
+        self.assertTrue(result.rigid)
+        self.assertIsNone(melee_command(result, result.time, (0.5, 0.45), None))
+        # A nearby living cue must win even during the initial single-baseline check.
+        live = proposal.history.step(self.gray, 0.15, (0, 0), self.aspect, None, (proposal.target.xy,))
+        self.assertFalse(live.rigid(proposal.target.xy, self.aspect, stale=False, inspected=True))
+
+    def test_static_proposal_is_checked_before_player_occlusion(self):
+        xy = (0.653, 0.45)
+        history = SceneHistory()
+        for i in range(4):
+            history = history.step(self.gray, i * 0.14, (0, 0), self.aspect, None, ())
+            history = history.inspect_approach([(0.82, 0.27, xy)] * 3, self.aspect, ())
+            self.assertEqual(history.stationary(xy, self.aspect), i == 3)
+        self.assertEqual(len(history.still), 2)
+        drift = (-0.10, 0.0)
+        at_player = (xy[0] + drift[0], xy[1])
+        covered = np.roll(self.gray, -32, axis=1)
+        covered[71:91, 170:184] = 255
+        overlap = history.step(covered, 0.56, drift, self.aspect, None, ())
+        self.assertTrue(overlap.stationary(at_player, self.aspect))
+        self.assertFalse(overlap.stationary(xy, self.aspect))
+        observed = overlap.step(covered, 0.70, (0, 0), self.aspect, None, (at_player,))
+        self.assertFalse(observed.stationary(at_player, self.aspect))
+
+    def test_independent_movement_releases_a_still_target(self):
+        xy = (0.65, 0.45)
+        boxes = [(0.79, 0.267, xy)]
+        history = SceneHistory()
+        for i in range(5):
+            history = history.step(self.gray, i * 0.14, (0, 0), self.aspect, None, ())
+            history = history.inspect_approach(boxes, self.aspect, (xy,))
+        self.assertFalse(history.still)
+        still = history.inspected(xy).step(self.gray, 0.70, (0, 0), self.aspect, None, ()).inspected(xy)
+        self.assertTrue(still.stationary(xy, self.aspect))
+        moving = self.gray.copy()
+        moving[71:91, 201:215] = self.gray[101:121, 201:215]
+        woke = still.step(moving, 0.84, (0, 0), self.aspect, None, ()).inspect_approach(boxes, self.aspect, ())
+        self.assertFalse(woke.stationary(xy, self.aspect))
+        self.assertTrue(still.stationary(xy, self.aspect))
+
+    def test_raised_prop_allows_small_parallax_but_not_fresh_motion_or_hud_cues(self):
+        a = SceneHistory().step(self.gray, 0, (0, 0), self.aspect, None, ())
+        b = a.step(np.roll(self.gray, 1, axis=1), 0.14, (0, 0), self.aspect, None, ())
+        self.assertFalse(b.static_contact(self.pos, self.aspect))
+        c = b.step(np.roll(self.gray, 2, axis=1), 0.28, (0, 0), self.aspect, None, ())
+        self.assertTrue(c.static_contact(self.pos, self.aspect))
+        self.assertFalse(c.static_contact((0.0, 0.0), self.aspect))
+        moving = b.step(np.roll(self.gray, 7, axis=1), 0.28, (0, 0), self.aspect, None, ())
+        self.assertFalse(moving.static_contact(self.pos, self.aspect))
+        live = b.step(np.roll(self.gray, 2, axis=1), 0.28, (0, 0), self.aspect, None, (self.pos,))
+        self.assertFalse(live.static_contact(self.pos, self.aspect))
+
+    def test_stale_box_cannot_start_attack_after_static_rejection(self):
+        from unittest.mock import patch
+
+        from live_poe2_encounter import observe
+
+        frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 4, 0), 4, 1)
+        rgb = np.repeat(frame[:, :, None], 3, axis=2)
+        candidate = {"class_id": 1, "cx": self.pos[0], "cy": self.pos[1], "score": 0.95, "h": 0.12}
+        with (
+            patch.object(SceneHistory, "rigid", return_value=False),
+            patch.object(SceneHistory, "static_contact", side_effect=[True, False]),
+        ):
+            rejected = observe(rgb, [candidate], 0, None)
+            carried = observe(rgb, [], 0.10, rejected)
+            fresh = observe(rgb, [candidate], 0.20, carried)
+        self.assertTrue(rejected.rigid)
+        self.assertTrue(carried.rigid)
+        self.assertIsNone(melee_command(carried, 0.10, (0.5, 0.45), None))
+        self.assertFalse(fresh.rigid)
+        self.assertTrue(melee_command(fresh, 0.20, (0.5, 0.45), None)[3])
+
+    def test_translation_gain_and_new_movement(self):
+        step = (2 / 320, -3 / 180)
+        a = SceneHistory().step(self.gray, 0, (0, 0), self.aspect, None, ())
+        b = a.step(np.roll(self.gray, (-3, 2), axis=(0, 1)), 0.14, step, self.aspect, None, ())
+        current = np.roll(self.gray, (-6, 4), axis=(0, 1)) * 2
+        c = b.step(current, 0.28, step, self.aspect, None, ())
+        self.assertFalse(a.rigid(self.pos, self.aspect, stale=False))
+        self.assertFalse(b.rigid(self.pos, self.aspect, stale=False))
+        self.assertTrue(c.rigid(self.pos, self.aspect, stale=False))
+        changed = current.copy()
+        changed[71:91, 169:183] = current[71:91, 109:123]
+        moving = b.step(changed, 0.28, step, self.aspect, None, ())
+        self.assertFalse(moving.rigid(self.pos, self.aspect, stale=False))
+        self.assertTrue(c.rigid(self.pos, self.aspect, stale=False))
+
+    def test_discard_old_scans_and_keep_a_recent_living_outline(self):
+        history = SceneHistory()
+        for i in range(4):
+            history = history.step(
+                self.gray, i * 0.14, (0, 0), self.aspect, None, (self.pos,) if i == 0 else ()
+            )
+        self.assertFalse(history.rigid(self.pos, self.aspect, stale=True))
+        history = history.step(self.gray, 0.56, (0, 0), self.aspect, None, ())
+        self.assertTrue(history.rigid(self.pos, self.aspect, stale=True))
+        self.assertFalse(history.rigid((0.01, 0.01), self.aspect, stale=True))
+        self.assertFalse(
+            history.step(self.gray, 1.4, (0, 0), self.aspect, None, ()).rigid(self.pos, self.aspect, stale=True)
+        )
+
+    def test_multiple_deaths_preserve_living_replacements(self):
+        h = SceneHistory()
+        for i, pos in enumerate([self.pos, (0.42, 0.36)]):
+            h = h.step(self.gray, 0.14 * i, (0, 0), self.aspect, pos, ())
+        self.assertTrue(h.rigid(self.pos, self.aspect, stale=False))
+        h = h.step(self.gray, 0.28, (0, 0), self.aspect, None, (self.pos,))
+        self.assertFalse(h.rigid(self.pos, self.aspect, stale=False))
+        self.assertTrue(h.rigid((0.42, 0.36), self.aspect, stale=False))
+
+    def test_rigidity_veto_only_applies_to_model_only_swings(self):
+        target = Target(self.pos, "FOLO", 0.92)
+        e = Encounter(0, self.gray, (), target, 0, self.aspect, rigid=True)
+
+        def act(t):
+            return melee_command(replace(e, target=t), 0.01, (0.5, 0.45), None)
+
+        self.assertIsNone(act(target))
+        self.assertTrue(act(replace(target, source="health bar"))[3])
+        self.assertTrue(act(replace(target, source="target outline"))[3])
+        self.assertGreater(act(replace(target, xy=(0.68, 0.46)))[1], 0)
