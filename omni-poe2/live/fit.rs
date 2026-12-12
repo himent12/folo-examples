@@ -13,8 +13,7 @@ use folo_nn::{
     optim::{AdamW, GradAccumulator, Optimizer, StandardGroups},
 };
 use folo_omni::{
-    OmniActorCritic, OmniActorCriticConfig, OmniCriticAgg, OmniRlFeatureMode,
-    save_omni_actor_critic,
+    OmniActorCritic, OmniActorCriticConfig, OmniCriticAgg, OmniRlFeatureMode, save_omni_actor_critic,
 };
 use folo_vision::nms::Detection;
 use folo_world::{SymlogTwoHot, WorldActionConfig};
@@ -23,8 +22,8 @@ use serde_json::json;
 
 use super::encounter::{DIM, encode};
 use crate::{
-    NUM_ACTIONS, action_space, parse_arg, parse_arg_str, validate_known_flags,
-    validate_subdir_name, work_dir_from_args,
+    NUM_ACTIONS, action_space, parse_arg, parse_arg_str, validate_known_flags, validate_subdir_name,
+    work_dir_from_args,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -82,25 +81,14 @@ impl Scene {
                 encode(&boxes, w as f32, h as f32)
             }
             _ => {
-                return Err(
-                    "provide either features or detections and a positive [width,height]".into(),
-                );
+                return Err("provide either features or detections and a positive [width,height]".into());
             }
         };
         let weight = self.weight.unwrap_or(1.0);
-        if !features.iter().chain(&self.values).all(|v| v.is_finite())
-            || !weight.is_finite()
-            || weight < 0.
-        {
-            return Err(
-                "expected finite scores and features and a nonnegative finite weight".into(),
-            );
+        if !features.iter().chain(&self.values).all(|v| v.is_finite()) || !weight.is_finite() || weight < 0. {
+            return Err("expected finite scores and features and a nonnegative finite weight".into());
         }
-        Ok(Example {
-            features,
-            values: self.values,
-            weight,
-        })
+        Ok(Example { features, values: self.values, weight })
     }
 }
 
@@ -115,14 +103,8 @@ fn read_scenes(reader: impl BufRead) -> Result<Dataset> {
         }
         let scene: Scene = serde_json::from_str(&line).map_err(|e| format!("scene {n}: {e}"))?;
         let clip = scene.clip.trim();
-        if clip.is_empty()
-            || clips
-                .insert(clip.to_owned(), scene.split)
-                .is_some_and(|s| s != scene.split)
-        {
-            return Err(
-                format!("scene {n}: use nonempty clip names and disjoint train/val clips").into(),
-            );
+        if clip.is_empty() || clips.insert(clip.to_owned(), scene.split).is_some_and(|s| s != scene.split) {
+            return Err(format!("scene {n}: use nonempty clip names and disjoint train/val clips").into());
         }
         let dest = match scene.split {
             Split::Train => &mut data.train,
@@ -131,9 +113,7 @@ fn read_scenes(reader: impl BufRead) -> Result<Dataset> {
         dest.push(scene.example().map_err(|e| format!("scene {n}: {e}"))?);
     }
     if data.val.is_empty() || !data.train.iter().any(|r| r.weight > 0.0) {
-        return Err(
-            "need training examples with positive weight and a held-out validation clip".into(),
-        );
+        return Err("need training examples with positive weight and a held-out validation clip".into());
     }
     Ok(data)
 }
@@ -149,10 +129,7 @@ fn statistics(rows: &[Example]) -> (Features, Features) {
             m2[j] += delta * (x - mean[j]);
         }
     }
-    (
-        mean.map(|x| x as f32),
-        m2.map(|x| (x / rows.len() as f64).sqrt().max(0.01) as f32),
-    )
+    (mean.map(|x| x as f32), m2.map(|x| (x / rows.len() as f64).sqrt().max(0.01) as f32))
 }
 
 fn inputs(rows: &[Example], mean: &Features, std: &Features) -> Result<Tensor> {
@@ -170,15 +147,10 @@ fn inputs(rows: &[Example], mean: &Features, std: &Features) -> Result<Tensor> {
 
 fn train(rows: &[Example], x: &Tensor, seed: u64, steps: usize) -> Result<OmniActorCritic> {
     let n = rows.len();
-    let y = Tensor::from_vec(
-        rows.iter().flat_map(|r| r.values).collect(),
-        [n, NUM_ACTIONS],
-    )?;
+    let y = Tensor::from_vec(rows.iter().flat_map(|r| r.values).collect(), [n, NUM_ACTIONS])?;
     let weights = Tensor::from_vec(rows.iter().map(|r| r.weight).collect(), [n])?;
     let cfg = OmniActorCriticConfig {
-        action: WorldActionConfig::Discrete {
-            num_actions: NUM_ACTIONS,
-        },
+        action: WorldActionConfig::Discrete { num_actions: NUM_ACTIONS },
         feature_mode: OmniRlFeatureMode::GeoSpatial,
         feature_dim: DIM,
         hidden_dim: 64,
@@ -235,10 +207,7 @@ fn validate_export(
         let x = inputs(chunk, mean, std)?;
         let raw = inputs(chunk, &[0.; DIM], &[1.; DIM])?;
         let q = folded.predict_q_values(&raw)?.to_vec::<f32>()?;
-        let pi = folded
-            .forward_actor(&raw)?
-            .discrete_probs()?
-            .to_vec::<f32>()?;
+        let pi = folded.forward_actor(&raw)?.discrete_probs()?.to_vec::<f32>()?;
         let reference = model.predict_q_values(&x)?.to_vec::<f32>()?;
         let probs = model.forward_actor(&x)?.discrete_probs()?.to_vec::<f32>()?;
         for (&a, &b) in q.iter().chain(&pi).zip(reference.iter().chain(&probs)) {
@@ -264,18 +233,10 @@ fn validate_export(
 pub fn run(args: &[String]) -> Result<()> {
     validate_known_flags(
         args,
-        &[
-            "--work-dir",
-            "--out-subdir",
-            "--scenes",
-            "--member",
-            "--steps",
-            "--seed",
-        ],
+        &["--work-dir", "--out-subdir", "--scenes", "--member", "--steps", "--seed"],
         &[],
     )?;
-    let scenes =
-        PathBuf::from(parse_arg_str(args, "--scenes")?.ok_or("expected --scenes <file.jsonl>")?);
+    let scenes = PathBuf::from(parse_arg_str(args, "--scenes")?.ok_or("expected --scenes <file.jsonl>")?);
     let member = parse_arg(args, "--member", 1usize)?;
     let steps = parse_arg(args, "--steps", 150usize)?;
     if !(1..=3).contains(&member) || steps == 0 {
@@ -289,11 +250,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let dir = work_dir_from_args(args)?.join(folder).join("encounter_q");
     let path = dir.join(format!("{member}.folo"));
     if path.try_exists()? {
-        return Err(format!(
-            "{} already exists, use a fresh output directory",
-            path.display()
-        )
-        .into());
+        return Err(format!("{} already exists, use a fresh output directory", path.display()).into());
     }
     let data = read_scenes(BufReader::new(File::open(scenes)?))?;
     let (mean, std) = statistics(&data.train);
@@ -349,19 +306,12 @@ mod tests {
         let b = sample("val", "two", 0.66);
         let c = json!({"clip":"sim","split":"train","features":vec![0.0f32;DIM],"values":[0.,0.,0.,1.,0.,0.,0.,0.]});
         std::fs::write(&path, format!("{a}\n{b}\n{c}\n")).unwrap();
-        let args = [
-            "--work-dir",
-            td.path().to_str().unwrap(),
-            "--scenes",
-            path.to_str().unwrap(),
-            "--steps",
-            "2",
-        ]
-        .map(str::to_owned);
+        let args =
+            ["--work-dir", td.path().to_str().unwrap(), "--scenes", path.to_str().unwrap(), "--steps", "2"]
+                .map(str::to_owned);
         run(&args).unwrap();
         assert!(run(&args).is_err());
-        let policy =
-            crate::live::encounter::EncounterPolicy::load(&td.path().join("out"), 1).unwrap();
+        let policy = crate::live::encounter::EncounterPolicy::load(&td.path().join("out"), 1).unwrap();
         let mut scores = [0.; NUM_ACTIONS];
         let mut x = [0.; DIM];
         x[0] = 0.6;
