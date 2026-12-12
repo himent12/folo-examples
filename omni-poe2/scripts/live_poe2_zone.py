@@ -175,14 +175,11 @@ def _detect_boss_hp(rgb: np.ndarray, layout: str) -> float | None:
         _, lg, lb = _rgb16(rgb, by0, by1, lx0, lx1, sy, sx)
         if float(lg.mean()) >= 32.0 or float(lb.mean()) >= 42.0:
             continue
-        # On the compact bar the gold letters occupy the lower rows.
-        # Read the strip just above them so the title cannot bridge an
-        # empty stretch and hold the estimate near 61% life.
-        if cy0 == 0 and rgb.shape[0] >= 540:
-            r, g, b = _rgb16(rgb, 0.0225, 0.0265, bx0, bx1, 1, bx_s)
-        else:
-            r, g, b = _rgb16(rgb, by0, by1, bx0, bx1, sy, bx_s)
-        col_ok = ((r > 62) & ((r - g) > 32) & ((r - b) > 25)).mean(axis=0) >= 0.35
+        # The gold name can bridge an empty part of the compact life
+        # bar. Reject its warm green-blue gap, even on a downscaled HUD.
+        r, g, b = _rgb16(rgb, by0, by1, bx0, bx1, sy, bx_s)
+        crimson = (r > 62) & ((r - g) > 32) & ((r - b) > 25) & ((r - g) > 2 * (g - b))
+        col_ok = crimson.mean(axis=0) >= 0.35
         max_gap, end_c, gap = max(2, int(col_ok.size * 0.03)), 0, 0
         for ci, ok in enumerate(col_ok):
             end_c, gap = (ci + 1, 0) if ok else (end_c, gap + 1)
@@ -225,7 +222,8 @@ def scan_zone(rgb_uint8: np.ndarray) -> ZoneCue:
     ctl_e = _h_edge(rgb, 0.880, 0.915, 0.330, 0.640, sx)
     mk_e = _h_edge(rgb, 0.870, 0.905, 0.725, 0.820, 2 if rgb.shape[1] >= 1000 else 1)
     layout = "ctl" if (ctl_e >= 16.0 and ctl_e > mk_e) else ("mk" if mk_e >= 22.0 else "other")
-    if layout != "ctl" and _h_edge(rgb, 0.856, 0.888, 0.768, 0.864) > max(38.0, 1.3 * mk_e):
+    # A transient notification above the XP bar can mimic controller skills.
+    if _h_edge(rgb, 0.856, 0.888, 0.768, 0.864) > max(38.0, 1.3 * mk_e, ctl_e):
         layout = "small"
     sk = _detect_skill_mode(rgb, layout)
     hdr = _detect_zone_header(rgb, layout, mblu) if layout != "small" else "unknown"

@@ -246,6 +246,7 @@ class TestLivePoe2Zone(unittest.TestCase):
             self.assertIsNotNone(cue.boss_hp)
             assert cue.boss_hp is not None
             self.assertAlmostEqual(cue.boss_hp, hp, delta=0.02)
+            self.assertAlmostEqual(scan_zone(f[::2, ::2]).boss_hp, hp, delta=0.025)
         # Standard MK boss bar with bottom-center banner forcing ctl layout.
         mk_banner = _make_mk_frame(zone="combat")
         _draw_boss_bar(mk_banner, 0.65, mk=True)
