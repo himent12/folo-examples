@@ -271,6 +271,69 @@ class TestCursorMovement(unittest.TestCase):
         self.assertEqual(brain.macro_state, "TOWN")
         self.assertFalse(self.backend.events)
 
+    def test_wait_for_async_inference_releases_keys_without_resetting_session(self):
+        self.controller.apply(_make_tel())
+        self.assertTrue(self.controller.inference_active)
+        for _ in range(3):
+            self.assertEqual(self.controller.apply(None), "ARMED · WAIT")
+            self.assertFalse(self.controller.navigation_active)
+            self.assertTrue(self.controller.inference_active)
+            self.assertFalse(self.controller._held_keys)
+            self.assertEqual(self.controller.apply(_make_tel()), "ARMED [F8]")
+            self.assertTrue(self.controller.inference_active)
+        self.controller.set_armed(False)
+        self.assertFalse(self.controller.inference_active)
+
+    def test_slow_model_cannot_erase_fresh_area_pixels_or_restamp_old_boxes(self):
+        loop = object.__new__(FastControlLoop)
+        loop._async = object()
+        loop._controller = self.controller
+        brain = CampaignMacroBrain(step_id="a1_riverbank", starter_monk=True, clock=self.clock)
+        loop._macro = brain
+        assisted = []
+
+        def prepare(frame, det_boxes=None, **kwargs):
+            assisted.append((det_boxes, kwargs.get("enemy_proposals")))
+            self.clock.advance(0.010)
+            return PreparedScan(
+                brain._scan_gen,
+                UiFrameScan(menu_open=True),
+                self.clock(),
+                quest=QuestScan(valid=True, stop_cue="loading"),
+            )
+
+        brain.prepare_scan = prepare
+        with mock.patch("live_poe2_loop.time.perf_counter", self.clock):
+            for _ in range(2):
+                captured = self.clock.advance(0.2)
+                boxes = [{"class_id": 1}]
+                tel = dict(
+                    _make_tel(),
+                    captured_at=captured - 0.145,
+                    cur_boxes=boxes,
+                    enemy_proposals=boxes,
+                    model_hz=19.0,
+                    hp_pct=0.7,
+                    mana_pct=0.8,
+                )
+                pixels, pending, oldest = loop._prepare_observation(np.zeros((8, 8)), tel, captured, True)
+                self.assertEqual(oldest, captured)
+                self.assertTrue(pixels["screen_only"])
+                self.assertFalse(pixels["cur_boxes"])
+                self.assertNotIn("enemy_proposals", pixels)
+                self.assertNotIn("control", pixels)
+                out, _ = brain.commit_scan_and_decide(pending, pixels)
+                self.assertEqual(self.controller.apply(out), "MACRO PAUSED")
+            self.assertEqual(assisted, [(boxes, boxes), (None, None)] * 2)
+            self.assertTrue(brain._quest_observer._await_area)
+            # A fresh inference remains tied to its original frame.
+            captured = self.clock.advance(0.2)
+            tel["captured_at"] = captured - 0.05
+            fresh, _, oldest = loop._prepare_observation(np.zeros((8, 8)), tel, captured, True)
+            self.assertEqual(oldest, captured - 0.05)
+            self.assertEqual(fresh["cur_boxes"], boxes)
+            self.assertEqual(fresh["captured_at"], oldest)
+
     def test_dodge_uses_updated_direction_after_releasing_attack(self) -> None:
         self.controller.apply(_make_tel())
         self.clock.advance(0.04)

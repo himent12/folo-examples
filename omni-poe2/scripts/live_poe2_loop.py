@@ -12,6 +12,7 @@ import numpy as np
 from live_poe2_campaign import CampaignMacroBrain
 from live_poe2_capture import LiveSignalExtractor, ScreenCaptureSource, VideoFrameSource
 from live_poe2_control import MAX_INPUT_AGE_S, DesktopController
+from live_poe2_navigation import PreparedScan
 from live_poe2_rpc import AsyncInferenceWorker
 from live_poe2_window import WindowFrameStream
 
@@ -44,7 +45,11 @@ def _fresh_model(
         ), imag
     if not screen_active:
         return None, None
-    # Current pixels still support steering and melee. Never replay an old policy command.
+    return _screen_only(kwargs, model_hz), None
+
+
+def _screen_only(kwargs: dict[str, Any], model_hz: float) -> dict[str, Any]:
+    """Use current orb readings without carrying any model command or boxes forward."""
     return {
         "hp_pct": kwargs["hp_pct"],
         "mana_pct": kwargs["mana_pct"],
@@ -53,7 +58,7 @@ def _fresh_model(
         "recommendation_valid": False,
         "screen_only": True,
         "model_hz": model_hz,
-    }, None
+    }
 
 
 class FastControlLoop:
@@ -185,6 +190,50 @@ class FastControlLoop:
                 self._status_note,
                 self._eof,
             )
+
+    def _prepare_observation(
+        self,
+        frame: np.ndarray,
+        tel: dict[str, Any] | None,
+        captured_at: float,
+        screen_active: bool,
+    ) -> tuple[dict[str, Any] | None, PreparedScan | None, float]:
+        """Time pixel evidence separately when an older inference expires mid-scan."""
+        oldest = min(captured_at, (tel or {}).get("captured_at", captured_at))
+        macro = self._macro
+        if macro is None or not isinstance(tel, dict):
+            return tel, None, oldest
+        enabled = self._controller.enabled
+        live = enabled or self._async is not None
+        if live and not 0 <= time.perf_counter() - captured_at < MAX_INPUT_AGE_S:
+            return tel, None, oldest
+        macro.set_navigation_active(
+            self._controller.navigation_active, disarmed=enabled and not self._controller.armed
+        )
+        frame_time = captured_at if enabled else None
+        if not live or 0 <= time.perf_counter() - oldest < MAX_INPUT_AGE_S:
+            boxes = tel.get("cur_boxes")
+            pending = macro.prepare_scan(
+                frame,
+                det_boxes=boxes if isinstance(boxes, list) else None,
+                async_ocr=True,
+                frame_time=frame_time,
+                enemy_proposals=tel.get("enemy_proposals"),
+            )
+            if not live or oldest == captured_at or time.perf_counter() - oldest < MAX_INPUT_AGE_S:
+                return dict(tel, captured_at=oldest) if enabled else tel, pending, oldest
+        if (
+            not screen_active
+            or oldest >= captured_at
+            or not 0 <= time.perf_counter() - captured_at < MAX_INPUT_AGE_S
+        ):
+            return tel, None, oldest
+        # A slow worker cannot break consecutive loading/town observations. Discard
+        # the entire model-assisted scan and rebuild from the current pixels alone.
+        pixels = _screen_only(tel, tel["model_hz"])
+        if enabled:
+            pixels["captured_at"] = captured_at
+        return pixels, macro.prepare_scan(frame, async_ocr=True, frame_time=frame_time), captured_at
 
     def _suspend_input(self) -> None:
         """Release held controls and invalidate navigation evidence on any interruption."""
@@ -344,12 +393,13 @@ class FastControlLoop:
                     }
                     if rx:
                         infer_kw["reflex_only"] = True
+                    active = False
                     if self._async is not None and self._macro is not None:
                         context = (
                             job_gen,
                             mode,
                             horizon,
-                            self._controller.navigation_active,
+                            self._controller.inference_active,
                             getattr(src, "target_hwnd", None),
                         )
                         if context != model_context:
@@ -364,26 +414,10 @@ class FastControlLoop:
                         tel, imag = _fresh_model(self._async, fr, infer_kw, captured_at, active)
                     else:
                         tel, imag = self._client.infer(fr, **infer_kw)
-                    # Preserve the observation time across macro overrides and cursor interpolation.
-                    oldest = min(captured_at, (tel or {}).get("captured_at", captured_at))
-                    pending_scan = None
                     live = self._controller.enabled or self._async is not None
-                    fresh = not live or 0 <= time.perf_counter() - oldest < MAX_INPUT_AGE_S
-                    if fresh and self._macro is not None and isinstance(tel, dict):
-                        if self._controller.enabled:
-                            tel = dict(tel, captured_at=oldest)
-                        self._macro.set_navigation_active(
-                            self._controller.navigation_active,
-                            disarmed=self._controller.enabled and not self._controller.armed,
-                        )
-                        det_boxes = tel.get("cur_boxes") if isinstance(tel.get("cur_boxes"), list) else None
-                        pending_scan = self._macro.prepare_scan(
-                            fr_rgb,
-                            det_boxes=det_boxes,
-                            async_ocr=True,
-                            frame_time=captured_at if self._controller.enabled else None,
-                            enemy_proposals=tel.get("enemy_proposals"),
-                        )
+                    tel, pending_scan, oldest = self._prepare_observation(fr_rgb, tel, captured_at, active)
+                    if tel and tel.get("screen_only"):
+                        imag = None
                     dt = max(1e-4, t_loop - prev_loop) if prev_loop else 0.0
                     prev_loop = t_loop
                     ema_dt = dt if ema_dt <= 0.0 else (0.80 * ema_dt + 0.20 * dt)

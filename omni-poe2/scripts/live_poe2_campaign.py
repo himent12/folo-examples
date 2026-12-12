@@ -454,9 +454,13 @@ class CampaignMacroBrain:
             return None
         cur_step = self._steps[self._idx]
         matched = match_step_by_zone_text(self._steps, ocr_text)
-        # A clipped "Clearfell Encampment" header can read as the distinct combat zone "Clearfell".
-        if self._quest and self._quest.stop_cue == "town" and matched and matched.id != cur_step.town_id:
-            matched = None
+        # The starter route has one OCR destination. A clipped town header must
+        # never skip it or release the pause after its quest observer resets.
+        if self._starter_monk and cur_step.id in ("a1_riverbank", "a1_town"):
+            if cur_step.id == "a1_town" or not (self._quest and self._quest.stop_cue == "town"):
+                matched = None
+            elif matched and matched.id != cur_step.town_id:
+                matched = None
         if matched is not None and matched.id != cur_step.id:
             if matched.id == self._ocr_cand_id:
                 self._ocr_cand_hits += 1

@@ -368,7 +368,9 @@ class AreaTransitionTests(unittest.TestCase):
         saved = tick(town, "Clearfell Encampment")
         self.assertEqual(saved[1:], ("a1_town", ["a1_riverbank"]))
         self.assertEqual(brain.current_step.id, "a1_town")
-        self.assertIsNone(tick(town, "Clearfell Encampment"))
+        for clipped in ("Clearfell Encampment", "Clearfell", "Clearfell", "Clearfell"):
+            self.assertIsNone(tick(town, clipped))
+            self.assertEqual(brain.current_step.id, "a1_town")
 
     def test_pending_transition_blocks_old_route_and_held_buttons(self):
         from live_poe2_campaign import CampaignMacroBrain

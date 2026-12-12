@@ -402,6 +402,12 @@ class DesktopController:
             return not self.enabled or (self.armed and self._status in ("ARMED [F8]", "MACRO PAUSED"))
 
     @property
+    def inference_active(self) -> bool:
+        """Keep the model warm through a missing result, without treating that as movement."""
+        with self._lock:
+            return self.navigation_active or (self.armed and self._status in ("ARMED · WAIT", "ARMED · NO CTRL"))
+
+    @property
     def tap_status(self) -> TapStatus | None:
         """Expose the actual tap cooldown to the campaign. Preview runs simulate their own taps."""
         with self._lock:

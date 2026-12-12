@@ -70,7 +70,10 @@ that there is no usable dose. It does not reveal the exact remaining charge coun
 With `--campaign-ocr`, the campaign tracker waits for two matching area readings.
 The HUD can read the area in a confirmed town while input stays paused. A loading
 screen, death or interrupted confirmation clears pending readings. Keep the area
-text visible. The starter route stops in town.
+text visible. A capture interruption clears pending votes. If a model result expires
+during the scan, the controller can still read the current pixels after discarding
+the old predictions. The starter route stops in town. Use the manual step control
+to proceed beyond it.
 
 ## Return along a route
 
