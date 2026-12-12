@@ -371,6 +371,9 @@ class AreaTransitionTests(unittest.TestCase):
         for clipped in ("Clearfell Encampment", "Clearfell", "Clearfell", "Clearfell"):
             self.assertIsNone(tick(town, clipped))
             self.assertEqual(brain.current_step.id, "a1_town")
+        # G explicitly selects Riverbank again and starts a new run.
+        self.assertEqual(brain.prev_step(persist=False).id, "a1_riverbank")
+        self.assertNotEqual(brain.decide(_make_tel())["macro"]["state"], "TOWN")
 
     def test_pending_transition_blocks_old_route_and_held_buttons(self):
         from live_poe2_campaign import CampaignMacroBrain
@@ -405,6 +408,8 @@ class AreaTransitionTests(unittest.TestCase):
             out = brain.commit_scan_and_decide(None, _make_tel())[0]
             self.assertTrue(out["control"]["pause_inputs"])
             self.assertFalse(any(out["control"]["buttons"].values()))
+        self.assertEqual(brain.prev_step(persist=False).id, "a1_riverbank")
+        self.assertTrue(brain.decide(_make_tel())["control"]["pause_inputs"])
         self.assertEqual(brain.advance_step(persist=False).id, "a1_town")
         self.assertTrue(brain.decide(_make_tel())["control"]["pause_inputs"])
         self.assertEqual(brain.advance_step(persist=False).id, "a1_clearfell")

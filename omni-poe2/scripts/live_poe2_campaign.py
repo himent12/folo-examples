@@ -260,7 +260,7 @@ class CampaignMacroBrain:
                 self._idx += 1
             self._furthest_idx = self._idx
             nxt = self._steps[self._idx]
-            self._town_seen = False  # Only an explicit step advance releases the starter stop.
+            self._town_seen = False  # Only a manual change of step releases the starter stop.
             self._clear_transient_state_locked()
             snap = self._next_save_snapshot_locked(nxt.id)
         if persist:
@@ -272,6 +272,7 @@ class CampaignMacroBrain:
         with self._lock:
             if self._idx > 0:
                 self._idx -= 1
+                self._town_seen = False
             self._furthest_idx = self._idx
             cur = self._steps[self._idx]
             self._clear_transient_state_locked()
