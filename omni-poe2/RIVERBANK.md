@@ -63,7 +63,9 @@ readings while preserving the cooldown of a successful flask press.
 The combat tracker compares potential targets with nearby terrain after camera
 alignment. It remembers up to eight recent kills as the camera moves. A model box
 over a rigid patch near a recent kill can prompt a hover, but the Monk won't chase
-it or count it toward a crowd. A new outline or health bar can restore a target.
+it or count it toward a crowd. The same check runs before choosing the Miller from
+large boxes, so a fading minion cannot hide a different boss candidate. A new
+outline or health bar can restore a target.
 The comparison needs distinct earlier scans, even when scans slow to about four
 per second. A still, unhighlighted enemy can be missed. Flash effects, a customized
 HUD, occlusion, or a dark overlay can also hide cues. The Miller's crimson warning is useful for

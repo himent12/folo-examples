@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from typing import Any
 
 from live_poe2_path import MapRoute
@@ -11,7 +12,9 @@ from live_poe2_volley import sidestep
 Vec = tuple[float, float]
 
 
-def locate_miller(boxes: list[dict[str, Any]] | None, previous: Vec | None) -> Vec | None:
+def locate_miller(
+    boxes: list[dict[str, Any]] | None, previous: Vec | None, *, exclude: Callable[[Vec], bool] | None = None
+) -> Vec | None:
     """Estimate the bearing from large enemy proposals during a confirmed boss bar."""
 
     def number(x: Any) -> float:
@@ -25,6 +28,8 @@ def locate_miller(boxes: list[dict[str, Any]] | None, previous: Vec | None) -> V
         if not (0.08 < x < 0.92 and 0.09 < y < 0.82 and 0.045 < w < 0.29 and 0.14 <= h <= 0.45):
             continue
         if score < 0.27 or (h < 0.185 and w < 0.12):
+            continue
+        if exclude and exclude((x, y)):
             continue
         near = previous and math.hypot((previous[0] - x) * 16 / 9, previous[1] - y) < 0.15
         candidates.append((score + min(0.32, h) + (0.22 if near else 0.0), (x, y)))

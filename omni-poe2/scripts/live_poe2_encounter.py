@@ -689,16 +689,24 @@ def observe(
         ):
             probes.append((score, distance, xy))
     history = history.inspect_approach(probes, aspect, motion)
-    body = locate_miller(boxes, previous.miller_xy if previous else None) if boss_active else None
-    # A dying minion can briefly be the only large box in the arena. Size
-    # alone cannot overrule the latest kill. A live bar or outline can.
-    if (
-        body
-        and fallen
-        and _distance(body, fallen, aspect) < 0.094
-        and not any(_distance(body, cue.xy, aspect) < 0.075 for cue in visible)
-    ):
-        body = None
+
+    def unoccupied_kill(xy: Vec) -> bool:
+        if fallen and _distance(xy, fallen, aspect) < 0.094:
+            return not any(_distance(xy, cue.xy, aspect) < 0.075 for cue in visible)
+        return history.grave_age(xy, aspect, 0.094) < 3.5
+
+    # A large dying minion can outrank the actual boss. Filter before ranking,
+    # even for earlier kills. A live bar or outline reopens the spot.
+    def exclude_body(xy: Vec) -> bool:
+        return unoccupied_kill(xy) or (
+            history.grave_age(xy, aspect) < 6.0 and history.rigid(xy, aspect, stale=False)
+        )
+
+    body = (
+        locate_miller(boxes, previous.miller_xy if previous else None, exclude=exclude_body)
+        if boss_active
+        else None
+    )
     nearby = []
     for xy, score, distance in proposals:
         # A kill leaves a bright, enemy-shaped corpse. A visible bar or outline
@@ -707,9 +715,7 @@ def observe(
         # Inside melee range, require motion through the center of a faint box.
         tight = score < 0.25 and distance < 0.19
         moving = any(_distance(xy, p, aspect) < (0.035 if tight else 0.06) for p in motion)
-        if xy != body and (
-            (fallen and _distance(xy, fallen, aspect) < 0.094) or history.grave_age(xy, aspect, 0.094) < 3.5
-        ):
+        if unoccupied_kill(xy) or (xy != body and fallen and _distance(xy, fallen, aspect) < 0.094):
             # The death animation moves and can produce a very strong box.
             # Reacquire here only from a live outline or health bar.
             continue

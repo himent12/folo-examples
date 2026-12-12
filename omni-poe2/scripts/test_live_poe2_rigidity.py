@@ -333,6 +333,38 @@ class RigidityTests(unittest.TestCase):
         self.assertFalse(e.pack)
         self.assertIsNone(melee_command(e, e.time, (0.5, 0.45), None))
 
+    def test_boss_size_cannot_revive_an_earlier_minion(self):
+        from live_poe2_encounter import observe
+
+        frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 2, 0), 2, 1)
+        rgb = np.repeat(frame[:, :, None], 3, axis=2)
+        prior = observe(rgb, [], 1.0, None, boss_active=True)
+        history = replace(prior.history, kills=(((0.58, 0.45), 0.0), ((0.42, 0.45), 1.0)))
+        prior = replace(prior, history=history, fallen=(0.42, 0.45), last_kill=1.0)
+        corpse = {"class_id": 1, "cx": 0.58, "cy": 0.45, "score": 0.96, "h": 0.23, "w": 0.13}
+        e = observe(rgb, [corpse], 1.14, prior, boss_active=True)
+        self.assertIsNone(e.miller_xy)
+        self.assertFalse(e.pack)
+        self.assertIsNone(melee_command(e, e.time, (0.5, 0.45), None))
+
+    def test_reject_fallen_before_ranking_boss_candidates(self):
+        from live_poe2_encounter import observe
+
+        frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 2, 0), 2, 1)
+        rgb = np.repeat(frame[:, :, None], 3, axis=2)
+        corpse = {"class_id": 1, "cx": 0.54, "cy": 0.45, "score": 0.98, "h": 0.23, "w": 0.13}
+        boss = dict(corpse, cx=0.625, score=0.90)
+        prior = observe(rgb, [], 0, None, boss_active=True)
+        prior = observe(rgb, [], 0.26, prior, boss_active=True)
+        history = replace(prior.history, kills=(((0.54, 0.45), 0.26),))
+        prior = replace(prior, history=history, fallen=(0.54, 0.45), last_kill=0.26)
+        for boxes in ([corpse, boss], [boss, corpse]):
+            e = observe(rgb, boxes, 0.52, prior, boss_active=True)
+            self.assertEqual(e.miller_xy, (0.625, 0.45))
+            self.assertEqual(e.target.xy, e.miller_xy)
+            self.assertEqual(e.pack, (e.target,))
+            self.assertIsNotNone(melee_command(e, e.time, (0.5, 0.45), None))
+
     def test_miller_can_cross_an_earlier_kill(self):
         from live_poe2_encounter import observe
 
@@ -342,7 +374,9 @@ class RigidityTests(unittest.TestCase):
         prior = observe(rgb, [], 1.0, None, boss_active=True)
         dead = (0.625, 0.45)
         other = (0.42, 0.45)
-        history = replace(prior.history, kills=((dead, 0.0), (other, 1.0)))
+        # A living cue identified the Miller crossing the earlier kill on
+        # the prior scan. The bar can disappear between adjacent scans.
+        history = replace(prior.history, kills=((dead, 0.0), (other, 1.0)), live=((dead, 1.0),))
         prior = replace(prior, history=history, fallen=other, last_kill=1.0)
         e = observe(rgb, [box], 1.14, prior, boss_active=True)
         self.assertEqual(e.miller_xy, dead)
