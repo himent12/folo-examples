@@ -465,20 +465,67 @@ python omni-poe2/scripts/live_poe2_hud.py \
 
 ### Two-Layer Campaign Macro-Brain (`poe2_campaign.json` + `live_poe2_vision_ui.py` + `live_poe2_campaign.py`)
 
-Pass `--campaign` (or `--act <1..6>` / `--campaign-step <id>`) to layer a lightweight ~4 Hz **Campaign Macro-Brain**
-on top of the 60+ Hz `FoloOmniModel` combat reflex loop (still strictly pure RGB screen pixels + opt-in user-space
-`SendInput` — zero memory reads, zero hooks):
+Pass `--campaign` (or `--act <1..6>` / `--campaign-step <id>`) to add campaign decisions to the
+`FoloOmniModel` reflex loop. The controller reads screen pixels and uses opt-in desktop input.
 
-- **Instant 60+ Hz System-1 Combat Handoff (`COMBAT`):** Whenever `FoloOmniModel` sees enemies, AoEs, or projectiles
-  (or `risk >= 0.35` / `hp < 72%`), the macro brain passes 100% of raw 60+ Hz combat control straight through with a
-  `0.45 s` post-combat hysteresis window.
-- **Minimap Fog-of-War Explorer & Marker Navigation (`EXPLORE` / `TRANSITION` / `TOWN`):** Reads PoE2's top-right
-  corner minimap into 8 angular sectors to steer toward open walkable fog-of-war frontiers while tracking orange zone
-  exits, blue waypoints, and golden quest `!` markers; suppresses combat attacks inside town hubs.
-- **High-Value Loot Pickup (`LOOT`), Multi-Stage Wall Unstuck (`UNSTUCK`), Death Recovery (`RESPAWN`) & Menu Guard (`MENU`/`DIALOG`):**
-  Collects out-of-combat Unique/Rare/Currency loot plates (with a 2.2 s spatial timeout blacklist), escapes blocked
-  corners via `+90° + Dodge Roll` → `-90°` → `180°` sweeps when optical flow stalls, clicks *Resurrect at Checkpoint*
-  on death screens, and immediately pauses all automated inputs while inventory/passive/dialog panels are open.
+#### The Riverbank with a starter Monk
+
+The [Riverbank field guide](RIVERBANK.md) covers video replay, return routes, the encounter
+policy and its offline training command, and the HUD states for the Miller and town transition.
+
+Use `--campaign-step a1_riverbank --build ice_strike_monk --level 1 --move-style wasd`.
+Keep the corner map visible and bind the basic attack to the left mouse button and life flask to **1**.
+Enemy mini life bars provide an additional cue. Control starts disarmed. **F8** arms or disarms,
+and **F9** or **Esc** releases controls. Keep the game in the foreground.
+
+- **Targeting** in `live_poe2_encounter.py` combines enemy boxes with overhead life bars and red body
+  outlines below a monster nameplate. It compensates for camera movement and aims at approaching motion
+  to check for a highlight. The tracker requires both brightening and darkening in a moving patch
+  to reject reflections on wet ground. Motion alone cannot trigger an attack. A still, unhighlighted enemy without
+  a bar can be missed. The Monk approaches with WASD, stops in melee range and waits for the cursor
+  before attacking. The HUD reports the active cue. Low life triggers a flask independently of combat.
+- **Weak predictions** are opt-in with `--enemy-proposals` and require a matching engine build.
+  Only class 1 gets the lower 0.14 cutoff. The engine separates candidates at or below 0.25 from
+  the usual boxes before scoring risk or actions. The Monk checks for independent nearby motion
+  before using one. A proposal by itself never triggers a strike.
+- **Exploration** in `live_poe2_path.py` locates the orange player pin, traces nearby walls and searches
+  connected floor in all eight directions. The planner carries its destination across map scrolls,
+  uses rock texture to close gaps hidden by the pin and checks single-file openings before stopping.
+  A distinct cyan arc biases connected paths toward the unexplored edge, even after rearming.
+  It penalizes recent ground and checks diagonal corners. A distant model box behind the route
+  cannot reverse exploration by itself. Nearby threats, enemy outlines and life bars still take priority.
+  A missing pin or unusable path shows `MAP WAIT` and releases movement. The map gives a local route.
+  Reaching a quest or finishing the zone still depends on exploration.
+- **Scheduling** in `live_poe2_loop.py` keeps live capture and input separate from the model worker
+  for this profile. The controller checks the screen for menus each tick and scans for enemies and
+  walls about eight times per second. It discards model results more than 150 ms old and uses current
+  screen cues while a new result is pending. The header distinguishes screen-only fallback from
+  model age. The frequency is the control loop rate. Video playback never dispatches desktop input.
+- **Windows capture** is optional. Install `windows-capture==2.0.1` and `opencv-python` for
+  `--native-window` in Windowed Fullscreen. The source in `live_poe2_window.py` binds one window
+  handle, preserves the original capture timestamp and discards old frames. It releases control
+  on capture loss or a client-size mismatch. The HUD clears old recommendations and shows
+  the reason for the interruption. Restart the HUD if the game replaces its window.
+  If the HUD often shows `SCREEN ONLY`, try a 60 FPS foreground cap and check the game frame
+  counter. The HUD does not change game settings.
+- **Policy evaluation** with `--video <clip> --headless-out <output.mp4> --policy-audit` prints
+  a JSON action histogram, longest repeated action, dominant share and entropy in bits. It counts
+  distinct inference calls before campaign overrides and excludes invalid recommendations from
+  the histogram. A single repeated action has zero entropy. Use labeled observations to evaluate accuracy.
+
+#### Campaign controls
+
+- **Combat** in other zones and profiles passes through to the reflex controller when enemies,
+  projectiles, hazards, high risk or low life are detected. The usual hold time is 0.45 seconds.
+- **Recovery** in `live_poe2_navigation.py` checks map or camera displacement for stalls and loops.
+  `UNSTUCK` uses open detours when the wall map is available. After three failed attempts, `BLOCKED`
+  releases inputs. Disarm with **F8**, reposition manually, then press **F8** again to retry.
+  **Space** in the HUD also resets navigation.
+- **WASD cursor motion** in `live_poe2_motion.py` eases into turns and starter Monk attacks.
+  Each intermediate move checks focus, window bounds, manual override, kill keys and target age.
+  Precision interactions use direct targeting. Aim stays in native window coordinates.
+- **Loot, respawn and menus** use the existing 2.2 second timeout for unreachable Unique, Rare and Currency
+  loot, click *Resurrect at Checkpoint* on death screens and pause inputs on inventory, passive or dialog panels.
 - **Acts 1–3 Zone Route & Permanent Bonuses (+ Act 4 & Acts 5–6 Transition Milestones):** Tracks detailed zone-by-zone
   milestones and permanent character bonuses across Acts 1–3 plus Act 4 Kingsmarch/Karui and high-level Acts 5–6
   endgame transition placeholders (saved atomically to `~/.folo/poe2_campaign_state.json`), with optional non-blocking
@@ -500,11 +547,12 @@ python omni-poe2/scripts/live_poe2_hud.py \
 
 ### Curated PoE2 SSF Builds & Weapon/Gear Scorer (`poe2_builds.json` + `live_poe2_build.py`)
 
-Includes six current-meta PoE2 SSF / endgame build profiles (`ed_contagion_lich`, `shield_wall_smith`,
-`stormblast_tactician`, `lightning_arrow_deadeye`, `ice_strike_monk`, `minion_infernalist`), each with preferred
-weapons, weapon/armor stat weights, ordered level 1–100 passive-tree checkpoints, and 60 Hz keybind/movement defaults.
-Hover any item in Path of Exile 2, press `Ctrl+C`, and press **`[C]`** in the HUD (or pass `--score-item <file>`) to
-rate the item `0–100` (`S` UPGRADE → `D` VENDOR) with pDPS/eDPS, `+Skill Levels`, resists, and missing priority mods.
+The six profiles cover a Lich, Smith, Tactician, Deadeye, Monk and Infernalist. Use `--list-builds`
+for the profile IDs and the passive recommendation at your chosen level. To rate an item, copy its
+tooltip with `Ctrl+C` in the game and press **C** in the HUD, or pass `--score-item <file>`.
+For levels 1–19 the [starter Monk comparison](RIVERBANK.md#compare-starter-monk-equipment) uses a
+small learned quarterstaff scorer. Supply `--equipped <file>` to compare two actual weapons. The other
+profiles use curated stat weights. Treat the results as suggestions and check your own gear and tree.
 
 ### Capture options & interactive HUD hotkeys
 

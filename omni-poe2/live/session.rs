@@ -14,7 +14,7 @@ use folo_omni::{
     OmniReflexRunner, TemporalDetectEngine,
 };
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
-use folo_vision::nms::NmsConfig;
+use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::codec::{neg_one_tensor_to_image_checked, tensor_all_finite};
 use folo_world::{OdeSolver, SampleConfig, WorldActionConfig, WorldValueHead};
 use image::{ImageBuffer, Rgb, imageops::FilterType};
@@ -26,6 +26,7 @@ use crate::{
 
 use super::LiveMode;
 use super::control::CursorController;
+use super::encounter::{self, EncounterPolicy};
 use super::protocol::{
     DEFAULT_HP_PCT, DEFAULT_MANA_PCT, LiveActionBranch, LiveBoxOut, LiveReadyResponse, LiveTickResponse,
     MAX_HORIZON, MAX_SAMPLE_STEPS, sanitize_action_id, sanitize_flow_f32, sanitize_unit_f32,
@@ -35,6 +36,17 @@ use super::scoring::{
     score_heuristic_fallback, score_mpc_branches,
 };
 
+const DETECTION_CONF: f32 = 0.25;
+
+// Partition before any risk, action, cursor, or HUD computation. NMS returns
+// descending scores, so proposals cannot displace stronger boxes in the top 24.
+pub(super) fn split_proposals(dets: &mut Vec<Detection>, w: f32, h: f32) -> Vec<LiveBoxOut> {
+    let first = dets.partition_point(|d| d.score > DETECTION_CONF);
+    let proposals = dets_to_live_boxes(&dets[first..], w, h);
+    dets.truncate(first);
+    proposals
+}
+
 /// Runtime options passed to [`LiveSession::new`].
 #[derive(Clone, Debug)]
 pub struct LiveSessionOptions {
@@ -42,6 +54,8 @@ pub struct LiveSessionOptions {
     pub precision: String,
     pub default_mode: LiveMode,
     pub reflex_stride: usize,
+    /// Extract weak enemy boxes for screen confirmation without changing threat scores.
+    pub enemy_proposals: bool,
     pub default_horizon: usize,
     pub default_sample_steps: usize,
     pub default_fast_actor_only: bool,
@@ -55,6 +69,7 @@ impl Default for LiveSessionOptions {
             precision: "F32".into(),
             default_mode: LiveMode::Mpc,
             reflex_stride: 0,
+            enemy_proposals: false,
             default_horizon: 2,
             default_sample_steps: 2,
             default_fast_actor_only: false,
@@ -129,6 +144,7 @@ pub struct LiveSession {
     pub(super) batched: Option<BatchedOmniRolloutEngine<FoloOmniModel>>,
     prior_mode: BatchedPriorMode,
     pub(super) ac_opt: Option<OmniActorCritic>,
+    encounter: Option<EncounterPolicy>,
     vh_opt: Option<WorldValueHead>,
     cursor: CursorController,
     all_acts: Vec<Action>,
@@ -158,6 +174,22 @@ pub struct LiveSession {
 }
 
 impl LiveSession {
+    /// Load optional companion Q critics after enabling weak proposal extraction.
+    pub(super) fn enable_encounter_q(
+        &mut self,
+        dir: &std::path::Path,
+        count: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.td.model().config().class_names != crate::CLASS_NAMES
+            || !self.ac_opt.as_ref().is_some_and(|a| a.config().use_q_critic)
+        {
+            return Err("--encounter-q needs the PoE2 detector and a primary discrete Q critic".into());
+        }
+        self.encounter = Some(EncounterPolicy::load(dir, count)?);
+        self.rl_mode.push_str(&format!("+encounter_q{count}"));
+        Ok(())
+    }
+
     /// Build a live inference session from a loaded `FoloOmniModel` and optional F32 critic.
     pub fn new(
         model: FoloOmniModel,
@@ -179,7 +211,13 @@ impl LiveSession {
         let rl_mode = rl_mode_label(ac_opt.as_ref(), vh_opt.as_ref());
         let prior_mode_str = prior_mode_label(opts.prior_mode);
 
-        let nms_det = NmsConfig { conf: 0.25, iou: 0.50, max_det: 24, ..NmsConfig::default() };
+        let nms_det = NmsConfig {
+            conf: DETECTION_CONF,
+            per_class_conf: opts.enemy_proposals.then(|| [(1, 0.14)].into()),
+            iou: 0.50,
+            max_det: encounter::MAX_BOXES,
+            ..NmsConfig::default()
+        };
         let nms_fut = NmsConfig { conf: 0.22, iou: 0.50, max_det: 20, ..NmsConfig::default() };
 
         let mut td = TemporalDetectEngine::with_sample_config(
@@ -209,6 +247,7 @@ impl LiveSession {
             batched: None,
             prior_mode: opts.prior_mode,
             ac_opt,
+            encounter: None,
             vh_opt,
             cursor: CursorController::new(),
             all_acts,
@@ -374,6 +413,7 @@ impl LiveSession {
 
     fn eval_fast_actor_from_td_state(
         &self,
+        geometry: Option<[f32; encounter::DIM]>,
         cur_boxes: &[LiveBoxOut],
         cur_risk: f64,
         hp_pct: f32,
@@ -381,31 +421,35 @@ impl LiveSession {
     ) -> Result<(Vec<LiveActionBranch>, usize, bool), Box<dyn std::error::Error>> {
         if let Some(ref ac) = self.ac_opt {
             let _ng = no_grad();
-            let (scores_vec, v_opt, is_q) = folo_core::with_autocast(false, || -> folo_omni::Result<_> {
-                let feats = ac.extract_features_from_state(self.td.model(), self.td.rollout_state())?;
-                if ac.config().use_q_critic {
-                    let q_vals = ac
-                        .predict_q_values(feats.as_tensor())?
-                        .to_dtype(DType::F32)?
-                        .to_device(Device::Cpu)?
-                        .to_vec::<f32>()?;
-                    Ok((q_vals, None::<f64>, true))
-                } else {
-                    let dist = ac.forward_actor(feats.as_tensor())?;
-                    let log_probs = dist
-                        .discrete_log_probs()?
-                        .to_dtype(DType::F32)?
-                        .to_device(Device::Cpu)?
-                        .to_vec::<f32>()?;
-                    let v_vec = ac
-                        .predict_value(feats.as_tensor())?
-                        .to_dtype(DType::F32)?
-                        .to_device(Device::Cpu)?
-                        .to_vec::<f32>()?;
-                    let vs = v_vec.first().copied().map(f64::from).unwrap_or(f64::NAN);
-                    Ok((log_probs, Some(vs), false))
-                }
-            })?;
+            let (mut scores_vec, v_opt, is_q) =
+                folo_core::with_autocast(false, || -> folo_omni::Result<_> {
+                    let feats = ac.extract_features_from_state(self.td.model(), self.td.rollout_state())?;
+                    if ac.config().use_q_critic {
+                        let q_vals = ac
+                            .predict_q_values(feats.as_tensor())?
+                            .to_dtype(DType::F32)?
+                            .to_device(Device::Cpu)?
+                            .to_vec::<f32>()?;
+                        Ok((q_vals, None::<f64>, true))
+                    } else {
+                        let dist = ac.forward_actor(feats.as_tensor())?;
+                        let log_probs = dist
+                            .discrete_log_probs()?
+                            .to_dtype(DType::F32)?
+                            .to_device(Device::Cpu)?
+                            .to_vec::<f32>()?;
+                        let v_vec = ac
+                            .predict_value(feats.as_tensor())?
+                            .to_dtype(DType::F32)?
+                            .to_device(Device::Cpu)?
+                            .to_vec::<f32>()?;
+                        let vs = v_vec.first().copied().map(f64::from).unwrap_or(f64::NAN);
+                        Ok((log_probs, Some(vs), false))
+                    }
+                })?;
+            if is_q && let (Some(model), Some(features)) = (&self.encounter, geometry) {
+                model.adjust(features, &mut scores_vec)?;
+            }
             return Self::score_policy_vector(
                 &scores_vec,
                 v_opt,
@@ -617,6 +661,7 @@ impl LiveSession {
         let was_initialized = self.td_initialized;
         let eff_mode = self.resolve_tick_mode(params);
 
+        let enemy_proposals;
         let use_single_plan_reflex = match eff_mode {
             LiveMode::Reflex => true,
             LiveMode::FastActor => self.ac_opt.is_some() || self.vh_opt.is_none(),
@@ -652,7 +697,7 @@ impl LiveSession {
                 }
                 return Err(e);
             }
-            let reflex_out = match self.reflex.step(self.td.model(), self.ac_opt.as_ref(), &frame) {
+            let mut reflex_out = match self.reflex.step(self.td.model(), self.ac_opt.as_ref(), &frame) {
                 Ok(out) => out,
                 Err(e) => {
                     if !was_initialized {
@@ -662,20 +707,29 @@ impl LiveSession {
                 }
             };
             let det_ms = r_start.elapsed().as_secs_f64() * 1000.0;
+            let geometry = self.encounter.as_ref().map(|_| encounter::encode(&reflex_out.detections, wf, hf));
+            enemy_proposals = split_proposals(&mut reflex_out.detections, wf, hf);
             let cur_boxes = dets_to_live_boxes(&reflex_out.detections, wf, hf);
             let cur_risk = dets_threat_risk(&reflex_out.detections, wf, hf, hp_pct);
 
             let p_start = Instant::now();
             let (branches, best_idx, rec_valid) = match reflex_out.policy_scores {
-                Some(ref scores) => match Self::score_policy_vector(
-                    scores,
-                    reflex_out.state_value.map(f64::from),
-                    reflex_out.is_q_values,
-                    &cur_boxes,
-                    cur_risk,
-                    hp_pct,
-                    mana_pct,
-                ) {
+                Some(mut scores) => match (|| {
+                    if reflex_out.is_q_values
+                        && let (Some(model), Some(features)) = (&self.encounter, geometry)
+                    {
+                        model.adjust(features, &mut scores)?;
+                    }
+                    Self::score_policy_vector(
+                        &scores,
+                        reflex_out.state_value.map(f64::from),
+                        reflex_out.is_q_values,
+                        &cur_boxes,
+                        cur_risk,
+                        hp_pct,
+                        mana_pct,
+                    )
+                })() {
                     Ok(v) => v,
                     Err(e) => {
                         if !was_initialized {
@@ -711,7 +765,7 @@ impl LiveSession {
         } else {
             let want_anticipated = eff_mode == LiveMode::Hybrid;
             let td_start = Instant::now();
-            let td_out = if eff_mode == LiveMode::Hybrid {
+            let mut td_out = if eff_mode == LiveMode::Hybrid {
                 self.td.set_emit_anticipated(true);
                 if !self.td_bootstrapped {
                     let seed = self.reset_epoch.wrapping_mul(1009).wrapping_add(7);
@@ -751,6 +805,12 @@ impl LiveSession {
                 }
             };
             let det_ms = td_start.elapsed().as_secs_f64() * 1000.0;
+            let geometry = self
+                .encounter
+                .as_ref()
+                .filter(|_| eff_mode != LiveMode::Mpc)
+                .map(|_| encounter::encode(&td_out.detections, wf, hf));
+            enemy_proposals = split_proposals(&mut td_out.detections, wf, hf);
             let cur_boxes = dets_to_live_boxes(&td_out.detections, wf, hf);
             let cur_risk = dets_threat_risk(&td_out.detections, wf, hf, hp_pct);
 
@@ -775,7 +835,7 @@ impl LiveSession {
             let plan_res = if eff_mode == LiveMode::Mpc {
                 self.plan_mpc_tick(params, &cur_boxes, cur_risk, hp_pct, mana_pct)
             } else {
-                self.eval_fast_actor_from_td_state(&cur_boxes, cur_risk, hp_pct, mana_pct).map(
+                self.eval_fast_actor_from_td_state(geometry, &cur_boxes, cur_risk, hp_pct, mana_pct).map(
                     |(branches, best_idx, rec_valid)| {
                         let fut = dets_to_live_boxes(&td_out.anticipated_detections, wf, hf);
                         (branches, best_idx, rec_valid, fut, None, 0usize, 0usize)
@@ -848,6 +908,7 @@ impl LiveSession {
             observed_flow_speed: finite_f32(obs_flow),
             used_prior,
             cur_boxes,
+            enemy_proposals,
             fut_boxes,
             chosen_action_id: chosen.action_id,
             chosen_action_name: chosen.action_name.clone(),

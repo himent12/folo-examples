@@ -149,6 +149,8 @@ def resolve_engine_cmd(args: argparse.Namespace) -> list[str]:
         "--horizon", str(args.horizon),
         "--sample-steps", str(args.sample_steps),
     ])
+    if count := getattr(args, "encounter_q", 0):
+        cmd.extend(["--encounter-q", str(count)])
     mode_arg = getattr(args, "mode", None)
     if mode_arg:
         cmd.extend(["--mode", str(mode_arg)])
@@ -158,6 +160,7 @@ def resolve_engine_cmd(args: argparse.Namespace) -> list[str]:
     cmd.extend(
         f for f, on in (
             ("--f16", args.f16),
+            ("--enemy-proposals", bool(getattr(args, "enemy_proposals", False))),
             ("--tensor-cores", args.tensor_cores),
             ("--full-encode-prior", args.full_encode_prior),
             ("--no-imagined-rgb", bool(getattr(args, "no_imagined_rgb", False))),
@@ -195,9 +198,10 @@ def _attach_win32_job(proc: subprocess.Popen) -> int | None:
         return None
 
 
-def _terminate_and_close_win32_job(job: int | None, *, terminate: bool) -> None:
+def _terminate_and_close_win32_job(job: int | None, *, terminate: bool) -> bool:
+    """Report successful tree termination so callers can skip the slower PID fallback."""
     if job is None or sys.platform != "win32":
-        return
+        return False
     try:
         import ctypes
         from ctypes import wintypes
@@ -207,11 +211,12 @@ def _terminate_and_close_win32_job(job: int | None, *, terminate: bool) -> None:
         k32.TerminateJobObject.restype = wintypes.BOOL
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
         k32.CloseHandle.restype = wintypes.BOOL
-        if terminate:
-            k32.TerminateJobObject(wintypes.HANDLE(job), 1)
-        k32.CloseHandle(wintypes.HANDLE(job))
+        try:
+            return terminate and bool(k32.TerminateJobObject(wintypes.HANDLE(job), 1))
+        finally:
+            k32.CloseHandle(wintypes.HANDLE(job))
     except Exception:
-        pass
+        return False
 
 
 class LiveEngineClient:
@@ -309,7 +314,9 @@ class LiveEngineClient:
         rw, rh = self.model_res
         im = (
             frame_pil if frame_pil.size == (rw, rh) else frame_pil.resize((rw, rh), Image.Resampling.BILINEAR)
-        ).convert("RGB")
+        )
+        if im.mode != "RGB":
+            im = im.convert("RGB")
         flags = (
             (FLAG_WANT_IMAGINED_RGB if want_imagined_rgb else 0)
             | (FLAG_FAST_ACTOR_ONLY if fast_actor_only else 0)
@@ -365,17 +372,16 @@ class LiveEngineClient:
         pid = self.proc.pid
         if sys.platform == "win32":
             job = getattr(self, "_win_job", None)
-            if job is not None:
-                self._win_job = None
-                _terminate_and_close_win32_job(job, terminate=True)
-            with contextlib.suppress(Exception):
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(pid)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=3.0,
-                    check=False,
-                )
+            self._win_job = None
+            if not _terminate_and_close_win32_job(job, terminate=True):
+                with contextlib.suppress(Exception):
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=3.0,
+                        check=False,
+                    )
         else:
             import signal
 
@@ -505,7 +511,8 @@ class AsyncInferenceWorker:
             self._stop_done = True
 
     def _run(self) -> None:
-        ema_dt = 0.0
+        # Throughput includes frame acquisition, throttle waits, signal extraction and RPC.
+        completed: deque[float] = deque(maxlen=17)
         last_infer_start: float | None = None
         try:
             while True:
@@ -516,7 +523,7 @@ class AsyncInferenceWorker:
                         if self._pending is not None:
                             if self._min_interval <= 0.0 or last_infer_start is None:
                                 break
-                            wait_s = (last_infer_start + self._min_interval) - time.monotonic()
+                            wait_s = (last_infer_start + self._min_interval) - time.perf_counter()
                             if wait_s <= 0.0:
                                 break
                             self._cond.wait(timeout=min(wait_s, 0.2))
@@ -537,7 +544,7 @@ class AsyncInferenceWorker:
                     if do_reset:
                         self._ext.reset()
                         last_infer_start = None
-                        ema_dt = 0.0
+                        completed.clear()
                         self.client.reset()
                         with self._cond:
                             if job_gen == self._reset_gen and not self._reset_req:
@@ -549,9 +556,12 @@ class AsyncInferenceWorker:
                                     self._hz = 0.0
                     elif job is not None:
                         frame_pil: Image.Image = job["frame_pil"]
-                        last_infer_start = time.monotonic()
-                        hp, mana, act, flow, _ = self._ext.update(np.asarray(frame_pil, dtype=np.uint8))
-                        t0 = time.perf_counter()
+                        last_infer_start = time.perf_counter()
+                        rgb = job.get("frame_rgb")
+                        if rgb is None:
+                            hp, mana, act, flow, _ = self._ext.update(np.asarray(frame_pil, dtype=np.uint8))
+                        else:
+                            hp, mana, act, flow, _ = self._ext.update(rgb, image=frame_pil)
                         infer_kw: dict[str, Any] = {
                             "hp_pct": hp,
                             "mana_pct": mana,
@@ -565,8 +575,8 @@ class AsyncInferenceWorker:
                         if job.get("reflex_only"):
                             infer_kw["reflex_only"] = True
                         tel, imag = self.client.infer(frame_pil, **infer_kw)
-                        dt = max(1e-4, time.perf_counter() - t0)
-                        ema_dt = dt if ema_dt <= 0.0 else (0.75 * ema_dt + 0.25 * dt)
+                        if "captured_at" in job and isinstance(tel, dict):
+                            tel = dict(tel, captured_at=job["captured_at"])
                         with self._cond:
                             stale = (job_gen != self._reset_gen) or self._reset_req or self._stop
                             if not stale:
@@ -575,7 +585,9 @@ class AsyncInferenceWorker:
                                     self._imag = imag
                                     self._src_frame = frame_pil
                                     self._err = None
-                                    self._hz = 1.0 / ema_dt
+                                    completed.append(time.perf_counter())
+                                    elapsed = completed[-1] - completed[0]
+                                    self._hz = (len(completed) - 1) / elapsed if elapsed > 0.0 else 0.0
                         if not stale and self._on_result is not None:
                             self._on_result(tel)
                 except Exception as exc:

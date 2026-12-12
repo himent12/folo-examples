@@ -223,6 +223,17 @@ class TestVisionUiScanner(unittest.TestCase):
         self.assertAlmostEqual(pos[0], 0.50, places=2)
         self.assertAlmostEqual(pos[1], 0.62, places=2)
 
+        # Reproduce the two competing cues separately. A filled life orb
+        # invalidates a wide banner. A narrow red flash is never a banner.
+        alive = img.copy()
+        alive[155:170, 14:22] = (196, 25, 38)
+        self.assertFalse(vui.detect_death_screen(alive)[0])
+        flash = img.copy()
+        flash[54:86] = 24
+        flash[58:81, 143:169] = (210, 28, 28)
+        self.assertFalse(vui.detect_death_screen(flash)[0])
+        self.assertFalse(vui.scan_poe2_safety_fast(flash)[0])
+
         # Dark saturated fire/boss arena (no grey death desaturation) must NOT trigger death screen.
         boss = np.full((180, 320, 3), (120, 40, 10), dtype=np.uint8)
         boss[int(180 * 0.34):int(180 * 0.44), int(320 * 0.35):int(320 * 0.65)] = (210, 28, 28)
@@ -508,7 +519,10 @@ class TestCampaignMacroBrain(unittest.TestCase):
             ok_move = exp_brain.apply(_base_frame(), _make_tel(cur_boxes=[], risk=0.0), obs_flow_speed=0.12)
             assert ok_move is not None
             self.assertEqual(ok_move["macro"]["state"], "EXPLORE")
-            self.assertEqual(exp_brain._unstuck_stage, 0)
+            self.assertEqual(exp_brain._nav.stage, 2)  # A single spike cannot reset recovery.
+            clk.advance(1.05)
+            exp_brain.apply(_base_frame(), _make_tel(cur_boxes=[], risk=0.0), obs_flow_speed=0.12)
+            self.assertEqual(exp_brain._nav.stage, 0)
 
     def test_menu_releases_on_first_frame_within_cache_window_without_calling_ocr(self) -> None:
         clk = _FakeClock()

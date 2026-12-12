@@ -7,6 +7,7 @@ import contextlib
 import math
 import sys
 import textwrap
+import time
 from collections import deque
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 from live_poe2_capture import HUD_H, HUD_W, clamp_unit, finite_float
+from live_poe2_motion import CursorGlide, glide_mode
 from live_poe2_overlay import draw_live_keybind_strip, draw_tactical_radar_pip, draw_virtual_cursor
 
 # ---- 1280x720 Layout (aligned with FOLO design/tokens.json dark surface scale) ----
@@ -438,6 +440,7 @@ class HudRenderer:
         self.hist_hp: deque[float] = deque(maxlen=48)
         self.hist_risk: deque[float] = deque(maxlen=48)
         self.hist_val: deque[float] = deque(maxlen=48)
+        self._preview_glide: CursorGlide | None = None
         self.prev_ti = -1
         self.anim_scores: list[float] = []
         self.prev_valid: list[bool] = []
@@ -466,8 +469,22 @@ class HudRenderer:
         horizon_ui: int = 2,
         status_note: str = "",
         error_msg: str | None = None,
+        preview_time: float | None = None,
     ) -> Image.Image:
         self.frame_seq += 1
+        ctrl = (tel or {}).get("control")
+        mode = glide_mode(ctrl) if isinstance(ctrl, dict) else None
+        if (not paused and mode and control_status in ("DRY-RUN", "DISARMED [F8]", "READ-ONLY")
+                and not ctrl.get("pause_inputs") and tel.get("recommendation_valid", True) is True):
+            now = time.monotonic() if preview_time is None else preview_time
+            if self._preview_glide is None:
+                self._preview_glide = CursorGlide((640, 360), (0, 0, HUD_W, HUD_H), now)
+            target = round(clamp_unit(ctrl.get("aim_x")) * HUD_W), round(clamp_unit(ctrl.get("aim_y")) * HUD_H)
+            self._preview_glide.aim(target, mode, now)
+            ax, ay = self._preview_glide.step(now)
+            tel = dict(tel, control=dict(ctrl, aim_x=ax / HUD_W, aim_y=ay / HUD_H))
+        else:
+            self._preview_glide = None
         canvas = Image.new("RGB", (HUD_W, HUD_H), BG)
         d = ImageDraw.Draw(canvas)
         hp = clamp_unit((tel or {}).get("hp_pct", 0.85), 0.85)
@@ -544,14 +561,18 @@ class HudRenderer:
         det_ms = finite_float((tel or {}).get("detect_ms"))
         hz_val = max(0.0, finite_float(live_hz))
         spd = f"DET {det_ms:.1f}ms \u00b7 {hz_val:.1f} Hz"
+        if (tel or {}).get("screen_only"):
+            spd = f"SCREEN ONLY · {hz_val:.1f} Hz"
+        elif "model_age_ms" in (tel or {}):
+            spd = f"MODEL {finite_float(tel['model_age_ms']):.0f}ms old · {hz_val:.1f} Hz"
         xr = HUD_W - 14 - (text_w(d, spd, F_MONO) + 14)
         _pill(d, xr, 12, spd, RAISED, LINE_STRONG, FG, font=F_MONO, h=22)
 
         eff_mode = str((tel or {}).get("mode") or mode_ui or ("fast_actor" if fast_actor_ui else "mpc")).lower()
         if eff_mode == "reflex":
-            mode_lbl, m_bg, m_bd, m_fg = "REFLEX \u00b7 60Hz+", (14, 32, 46), CYAN, CYAN
+            mode_lbl, m_bg, m_bd, m_fg = "REFLEX", (14, 32, 46), CYAN, CYAN
         elif eff_mode == "hybrid":
-            mode_lbl, m_bg, m_bd, m_fg = "HYBRID \u00b7 60Hz+", (30, 22, 50), VIOLET, VIOLET
+            mode_lbl, m_bg, m_bd, m_fg = "HYBRID", (30, 22, 50), VIOLET, VIOLET
         elif eff_mode == "fast_actor" or fast_actor_ui:
             mode_lbl, m_bg, m_bd, m_fg = "FAST-ACTOR", (42, 28, 12), AMBER, AMBER
         else:
@@ -728,10 +749,11 @@ class HudRenderer:
 
         # Right pane: structured tactical readout
         tx = split_x + 16
-        _draw_text(d, (tx, CONS_Y + 10), "TACTICAL ASSESSMENT", fill=MUTED, font=F_HEAD)
+        title = "RAW POLICY" if (tel or {}).get("macro") else "TACTICAL ASSESSMENT"
+        _draw_text(d, (tx, CONS_Y + 10), title, fill=MUTED, font=F_HEAD)
         if tel is not None:
             rec_valid = bool(tel.get("recommendation_valid", True))
-            chosen_name = str(tel.get("chosen_action_name") or "Hold/Attack")
+            chosen_name = "Screen only" if tel.get("screen_only") else str(tel.get("chosen_action_name") or "Hold/Attack")
             chosen_id = int(finite_float(tel.get("chosen_action_id"), 0.0))
             margin_s = ""
             if rec_valid and branches:

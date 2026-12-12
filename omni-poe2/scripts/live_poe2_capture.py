@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+from functools import lru_cache
 import math
 import os
 import sys
@@ -62,6 +63,76 @@ def validate_subdir_name(flag: str, name: str) -> str:
 
 
 # ---- Live HUD Orb & Causal Optical-Flow Extractor (pure-NumPy 2D FFT fallback) ----
+def _life_surface(rgb: np.ndarray, coverage: float) -> float:
+    """Read the bright line at the liquid surface, ignoring the red glow *above* it during healing."""
+    h, w = rgb.shape[:2]
+    if h < 360 or not 1.70 <= w / h <= 1.85:
+        return coverage
+    # Sample the narrow center of the PC globe, clear of the left ornament and right shield arc.
+    top, bottom = round(h * 0.820), round(h * 0.978)
+    patch = rgb[top:bottom, round(w * 0.055):round(w * 0.078), :3].astype(np.float32)
+    if not patch.size:
+        return coverage
+    red, green, blue = patch.mean(axis=1).T
+    excess = red - np.maximum(green, blue)
+    gap = max(2, round(h / 240))
+    peak = red[gap:-gap] - 0.5 * (red[:-2*gap] + red[2*gap:])
+    i = int(np.argmax(peak)) + gap
+    # Require a narrow red ridge, darker glass above and real liquid underneath.
+    # Solid rectangular fills, bright reflections and the golden rim use the coverage fallback.
+    if (peak[i - gap] > 29 and red[i] > 95 and excess[i] > 46
+            and excess[i] > excess[i - gap] + 25 and red[i] > red[i + gap] + 3
+            and excess[i + gap] > 24 and (excess[i:] > 20).mean() >= 0.55):
+        return 1.0 - i / len(red)
+    if coverage >= 0.93 and (excess > 32).mean() >= 0.82:
+        return 1.0
+    return coverage
+
+
+def _overhead_life(rgb: np.ndarray) -> float | None:
+    """Read the short green life bar above the hero, even when a tooltip covers the orb.
+
+    Require its blue mana stripe at the same left edge and a dark red track
+    under the missing life. This excludes enemies, markers and green effects.
+    """
+    h, w = rgb.shape[:2]
+    if h < 480 or w < h or rgb.dtype != np.uint8:
+        return None
+    scale = h / 720
+    width = round(56 * scale)
+    mid, radius = w // 2, round(49 * scale)
+    if mid < radius:
+        return None
+    r, g, b = rgb[round(202 * scale):round(287 * scale), mid-radius:mid+radius, :3].astype(np.int16).transpose(2, 0, 1)
+    green = (g > 65) & (g - r > 38) & (g - b > 28)
+    counts = green.sum(axis=1)
+    # A resampled edge may have a full count but a washed-out empty track.
+    cy = int(np.argmax(counts + (g * green).mean(axis=1) / 256))
+    if not 2 <= counts[cy] <= width + 2 or cy + 9 * scale >= len(green):
+        return None
+    # Stripe fills left-to-right. Its left edge moves with camera shake.
+    row = np.flatnonzero(green[cy])
+    left, end = int(row[0]), int(row[-1])+1
+    if (abs(left + width/2 - radius) > 18 * scale or left < 1 or left+width >= 2*radius
+            or end-left > len(row)+1):
+        return None
+    next_to = green[max(0, cy-round(2*scale)):cy+round(2*scale)+1, left:end]
+    if (next_to.mean(axis=1) > 0.72).sum() < max(2,round(1.5*scale)):
+        return None
+    mana = (b > 83) & (b - r > 48) & (b - g > 32)
+    rows = mana[cy+round(3*scale):cy+round(8*scale)+1]
+    blue = rows[:, left:left+width]
+    if not np.any((blue[:, :max(3,width//3)].mean(axis=1) > 0.87)
+                  & ~rows[:, left-1] & ~rows[:, left+width]):
+        return None
+    if left+width-end > 2:
+        track = slice(end+1,left+width)
+        red = r[cy,track]
+        if ((red < 92) & (red - g[cy,track] > 8) & (red - b[cy,track] > 5)).mean() < 0.76:
+            return None
+    return min((end-left)/width, 1.0)
+
+
 def parse_poe2_hud_orbs(rgb: np.ndarray) -> tuple[float, float, bool, bool]:
     """Read bottom-left crimson Life Orb & bottom-right sapphire Mana Orb fills in `[0, 1]`.
 
@@ -89,7 +160,9 @@ def parse_poe2_hud_orbs(rgb: np.ndarray) -> tuple[float, float, bool, bool]:
     mana = float(np.clip(np.mean(mana_ok) / 0.92, 0.0, 1.0))
 
     bot = max(4, len(life_ok) // 4)
-    ctr = rgb[int(h * 0.35) : int(h * 0.65), int(w * 0.35) : int(w * 0.65)].astype(np.float32)
+    # Only a coarse sample is needed to reject flat color washes.
+    stride = max(1, h // 120)
+    ctr = rgb[int(h * 0.35):int(h * 0.65):stride, int(w * 0.35):int(w * 0.65):stride].astype(np.float32)
     red_flood = ctr.size > 0 and float(np.mean(ctr[:, :, 0] - np.maximum(ctr[:, :, 1], ctr[:, :, 2]))) > 55.0
     blue_flood = ctr.size > 0 and float(np.mean(ctr[:, :, 2] - np.maximum(ctr[:, :, 0], ctr[:, :, 1]))) > 55.0
     non_flat_frame = ctr.size > 0 and float(np.std(ctr)) > 4.0
@@ -125,36 +198,130 @@ def parse_poe2_hud_orbs(rgb: np.ndarray) -> tuple[float, float, bool, bool]:
 
     life_vis = bool(life_liquid or (life_dark_empty and (mana_liquid or life_bezel)))
     mana_vis = bool(mana_liquid or (mana_dark_empty and (life_liquid or mana_bezel)))
+    if life_vis and hp > 0:
+        hp = _life_surface(rgb, hp)
+    # The checkpoint's dark tooltip can pass both the empty-glass and
+    # partial-fill tests. Prefer an independently verified player bar.
+    if mana_vis and (not life_vis or hp < 0.95):
+        bar = _overhead_life(rgb)
+        if bar is not None:
+            hp, life_vis = bar, True
     return round(hp, 4), round(mana, 4), life_vis, mana_vis
 
 
+@lru_cache(maxsize=12)
+def _hann_window(h: int, w: int) -> np.ndarray:
+    window = np.outer(np.hanning(h), np.hanning(w)).astype(np.float32)
+    window.setflags(write=False)
+    return window
+
+
+_PHASE_PAD: dict[tuple[int, int], tuple[int, int]] = {
+    (183, 183): (192, 192),
+    (132, 212): (144, 216),
+}
+
+
+def unit_spectrum(patch: np.ndarray, shape: tuple[int, int] | None = None) -> np.ndarray | None:
+    """Compute a windowed unit-normalized 2D DFT for phase correlation (`cv2.dft` or `np.fft`)."""
+    h, w = patch.shape
+    if h < 4 or w < 4:
+        return None
+    f = patch.astype(np.float32, copy=False)
+    mean = float(f.mean())
+    # The Hann taper zeros both outer rows and columns. The interior
+    # must have texture of its own, even when a bright HUD edge flickers.
+    if float(np.std(f[1:-1, 1:-1])) < 1e-4:
+        return None
+    fh, fw = shape if shape is not None else _PHASE_PAD.get((h, w), (h, w))
+    win = _hann_window(h, w)
+    if cv2 is not None:
+        buf = np.zeros((fh, fw), dtype=np.float32)
+        np.subtract(f, mean, out=buf[:h, :w])
+        buf[:h, :w] *= win
+        spec = cv2.dft(buf, flags=cv2.DFT_COMPLEX_OUTPUT)
+        mag = cv2.magnitude(spec[:, :, 0], spec[:, :, 1])
+        # Each cached spectrum supplies one factor of the cross-power
+        # product. Split both floors across the two input spectra so
+        # weak noise at a window edge can't look like strong motion.
+        if float(mag.max()) < math.sqrt(1e-5):
+            return None
+        inv = 1.0 / np.maximum(mag, np.float32(1e-4))
+        spec[:, :, 0] *= inv
+        spec[:, :, 1] *= inv
+        return spec
+    spectrum = np.fft.rfft2((f - mean) * win, s=(fh, fw), axes=(-2, -1))
+    mag = np.abs(spectrum)
+    if float(np.max(mag)) < math.sqrt(1e-5):
+        return None
+    return spectrum / np.maximum(mag, 1e-4)
+
+
+def _subpixel_peak(corr: np.ndarray, py: int, px: int, pk: float) -> tuple[tuple[float, float], float]:
+    h, w = corr.shape
+    m1x, p1x = float(corr[py, (px - 1) % w]), float(corr[py, (px + 1) % w])
+    dx_d = m1x - 2.0 * pk + p1x
+    sub_x = 0.0 if abs(dx_d) < 1e-8 else max(-0.5, min(0.5, 0.5 * (m1x - p1x) / dx_d))
+    m1y, p1y = float(corr[(py - 1) % h, px]), float(corr[(py + 1) % h, px])
+    dy_d = m1y - 2.0 * pk + p1y
+    sub_y = 0.0 if abs(dy_d) < 1e-8 else max(-0.5, min(0.5, 0.5 * (m1y - p1y) / dy_d))
+    dx = px + sub_x
+    dy = py + sub_y
+    return (float(dx if dx <= w / 2 else dx - w), float(dy if dy <= h / 2 else dy - h)), max(0.0, pk)
+
+
+def correlate_spectra(
+    spec_a: np.ndarray, spec_b: np.ndarray, shape: tuple[int, int]
+) -> tuple[tuple[float, float], float]:
+    """Correlate pre-normalized spectra (`conj(spec_a) * spec_b`) with parabolic sub-pixel peak."""
+    if cv2 is not None and spec_a.ndim == 3:
+        cps = cv2.mulSpectrums(spec_b, spec_a, 0, conjB=True)
+        corr = cv2.idft(cps, flags=cv2.DFT_REAL_OUTPUT | cv2.DFT_SCALE)
+        _, pk, _, (px, py) = cv2.minMaxLoc(corr)
+        return _subpixel_peak(corr, int(py), int(px), float(pk))
+    corr = np.fft.irfft2(np.conj(spec_a) * spec_b, s=shape, axes=(-2, -1))
+    py, px = np.unravel_index(int(np.argmax(corr)), shape)
+    return _subpixel_peak(corr, int(py), int(px), float(corr[py, px]))
+
+
+def correlate_peak(spec_a: np.ndarray, spec_b: np.ndarray, shape: tuple[int, int]) -> float:
+    """Return only the maximum phase-correlation peak for coarse candidate screening."""
+    if cv2 is not None and spec_a.ndim == 3:
+        cps = cv2.mulSpectrums(spec_b, spec_a, 0, conjB=True)
+        corr = cv2.idft(cps, flags=cv2.DFT_REAL_OUTPUT | cv2.DFT_SCALE)
+        return float(cv2.minMaxLoc(corr)[1])
+    return float(np.fft.irfft2(np.conj(spec_a) * spec_b, s=shape, axes=(-2, -1)).max())
+
+
 def phase_correlate_numpy(patch_a: np.ndarray, patch_b: np.ndarray) -> tuple[tuple[float, float], float]:
-    """Pure-NumPy 2D FFT cross-power-spectrum phase correlation with parabolic sub-pixel peak."""
+    """2D FFT cross-power-spectrum phase correlation with parabolic sub-pixel peak."""
     h, w = patch_a.shape
     if h < 4 or w < 4:
         return (0.0, 0.0), 0.0
+    shape = _PHASE_PAD.get((h, w), (h, w))
+    if cv2 is not None:
+        sa = unit_spectrum(patch_a, shape)
+        if sa is None:
+            return (0.0, 0.0), 0.0
+        sb = unit_spectrum(patch_b, shape)
+        if sb is None:
+            return (0.0, 0.0), 0.0
+        return correlate_spectra(sa, sb, shape)
     pa_f = patch_a.astype(np.float32)
     pb_f = patch_b.astype(np.float32)
-    if float(np.std(pa_f)) < 1e-4 or float(np.std(pb_f)) < 1e-4:
+    if float(np.std(pa_f[1:-1, 1:-1])) < 1e-4 or float(np.std(pb_f[1:-1, 1:-1])) < 1e-4:
         return (0.0, 0.0), 0.0
-    win = np.outer(np.hanning(h), np.hanning(w)).astype(np.float32)
+    win = _hann_window(h, w)
     a = (pa_f - float(np.mean(pa_f))) * win
     b = (pb_f - float(np.mean(pb_f))) * win
-    cps = np.conj(np.fft.rfft2(a)) * np.fft.rfft2(b)
+    fh, fw = shape
+    cps = np.conj(np.fft.rfft2(a, s=(fh, fw), axes=(-2, -1))) * np.fft.rfft2(b, s=(fh, fw), axes=(-2, -1))
     mag = np.abs(cps)
     if float(np.max(mag)) < 1e-5:
         return (0.0, 0.0), 0.0
-    corr = np.fft.irfft2(cps / np.maximum(mag, 1e-8), s=(h, w))
-    py, px = np.unravel_index(int(np.argmax(corr)), (h, w))
-    pk = float(corr[py, px])
-
-    def _sub(m1: float, c0: float, p1: float) -> float:
-        denom = m1 - 2.0 * c0 + p1
-        return 0.0 if abs(denom) < 1e-8 else float(np.clip(0.5 * (m1 - p1) / denom, -0.5, 0.5))
-
-    dx = px + _sub(float(corr[py, (px - 1) % w]), pk, float(corr[py, (px + 1) % w]))
-    dy = py + _sub(float(corr[(py - 1) % h, px]), pk, float(corr[(py + 1) % h, px]))
-    return (float(dx if dx <= w / 2 else dx - w), float(dy if dy <= h / 2 else dy - h)), max(0.0, pk)
+    corr = np.fft.irfft2(cps / np.maximum(mag, 1e-8), s=(fh, fw), axes=(-2, -1))
+    py, px = np.unravel_index(int(np.argmax(corr)), (fh, fw))
+    return _subpixel_peak(corr, int(py), int(px), float(corr[py, px]))
 
 
 def estimate_camera_flow(gray_a: np.ndarray, gray_b: np.ndarray) -> tuple[float, float, float]:
@@ -173,7 +340,7 @@ def estimate_camera_flow(gray_a: np.ndarray, gray_b: np.ndarray) -> tuple[float,
         if pa.size < 16 or pb.size < 16 or float(np.std(pa)) < 4.0 or float(np.std(pb)) < 4.0:
             continue
         if cv2 is not None:
-            win = np.outer(np.hanning(pa.shape[0]), np.hanning(pa.shape[1])).astype(np.float32)
+            win = _hann_window(*pa.shape)
             pa_z = (pa.astype(np.float32) - float(np.mean(pa))) * win
             pb_z = (pb.astype(np.float32) - float(np.mean(pb))) * win
             (sx, sy), resp = cv2.phaseCorrelate(pa_z, pb_z)
@@ -200,12 +367,23 @@ class LiveSignalExtractor:
         self.prev_mana = 0.80
         self.prev_spd = 0.0
 
-    def update(self, rgb: np.ndarray) -> tuple[float, float, int, float, bool]:
+    def read_orbs(self, rgb: np.ndarray) -> tuple[float, float]:
+        """Refresh health on every capture without doing motion work for skipped inference frames."""
+        hp, mana, life_vis, mana_vis = parse_poe2_hud_orbs(rgb)
+        if life_vis:
+            self.prev_hp = hp
+        if mana_vis:
+            self.prev_mana = mana
+        return self.prev_hp, self.prev_mana
+
+    def update(self, rgb: np.ndarray, *, image: Image.Image | None = None) -> tuple[float, float, int, float, bool]:
+        """Consume one dispatched observation, reusing the original RGB image when available."""
         hp_r, mana_r, life_vis, mana_vis = parse_poe2_hud_orbs(rgb)
         hp = hp_r if life_vis else self.prev_hp
         mana = mana_r if mana_vis else self.prev_mana
         vis = life_vis or mana_vis
-        small = np.asarray(Image.fromarray(rgb).resize((160, 90), Image.Resampling.BILINEAR), dtype=np.float32)
+        source = image if image is not None and image.mode == "RGB" else Image.fromarray(rgb)
+        small = np.asarray(source.resize((160, 90), Image.Resampling.BILINEAR), dtype=np.float32)
         gray = (0.299 * small[:, :, 0] + 0.587 * small[:, :, 1] + 0.114 * small[:, :, 2]).astype(np.float32)
         act, spd_norm = 0, 0.0
         cur_mean = float(np.mean(gray))
@@ -439,7 +617,9 @@ class ScreenCaptureSource:
         window: str | None = None,
         monitor: int | None = None,
         region: tuple[int, int, int, int] | None = None,
+        compact: bool = False,
     ) -> None:
+        self._compact = compact
         enable_dpi_awareness()
         self.window, self.monitor, self.region, self.status_note = window, monitor, region, ""
         self.target_hwnd: int | None = None
@@ -518,7 +698,11 @@ class ScreenCaptureSource:
         hwnd, bbox = found
         self.target_hwnd = hwnd
         self.status_note = f"Window '{self.window}' ({bbox[2]-bbox[0]}x{bbox[3]-bbox[1]})"
-        return self._grab(bbox)
+        frame = self._grab(bbox)
+        # A single area reduction before orb parsing, inference and rendering keeps the full field
+        # of view. The desktop input backend independently maps normalized points to the native rect.
+        factor = min(frame.width // HUD_W, frame.height // HUD_H) if self._compact else 1
+        return frame.reduce(factor) if factor >= 2 else frame
 
 
 class VideoFrameSource:

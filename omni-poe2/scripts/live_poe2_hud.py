@@ -16,14 +16,15 @@ ZERO game process memory reading, ZERO DLL injection, ZERO anti-cheat bypass.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import contextlib
+import json
 import math
 import os
 import sys
-import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
 
@@ -31,6 +32,9 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+from live_poe2_trail import MapTrail  # noqa: E402
+from live_poe2_window import WindowFrameStream  # noqa: E402
+from live_poe2_loop import FastControlLoop, _infer_flags_for_mode  # noqa: E402
 from live_poe2_build import (  # noqa: E402
     get_build,
     get_passive_recommendation,
@@ -137,321 +141,59 @@ def format_build_note(build: dict[str, Any] | None, level: int = 45) -> str:
     if not isinstance(build, dict):
         return ""
     tree = get_passive_recommendation(build, level)
+    early = build.get("starter") or {}
+    if level <= early.get("max_level", 0):
+        return f"{early['name']} L{level} · {tree}"
     name = str(build.get("name") or build.get("id") or "Build")
     return f"Build: {name} (Lv{level}) \u00b7 Tree: {tree}" if tree else f"Build: {name}"
 
 
-def _make_source(args: argparse.Namespace) -> ScreenCaptureSource | VideoFrameSource:
+def _make_source(args: argparse.Namespace) -> ScreenCaptureSource | VideoFrameSource | WindowFrameStream:
     if args.video:
         return VideoFrameSource(args.video, loop=not args.no_loop)
     if args.region:
         return ScreenCaptureSource(region=parse_region_arg(args.region))
     if args.monitor is not None:
         return ScreenCaptureSource(monitor=args.monitor)
-    return ScreenCaptureSource(window=args.window or "Path of Exile 2")
+    source = WindowFrameStream if getattr(args, "native_window", False) else ScreenCaptureSource
+    return source(
+        window=args.window or "Path of Exile 2",
+        compact=bool(args.enable_control and not args.campaign_ocr),
+    )
 
 
-def _infer_flags_for_mode(mode: str, fast_actor_only: bool) -> tuple[bool, bool]:
-    m = (mode or "").lower()
-    if m == "reflex":
-        return False, True
-    if m == "fast" or fast_actor_only:
-        return True, False
-    return False, False
+class PolicyAudit:
+    """Measure raw policy diversity on distinct inference calls before any campaign override."""
 
+    def __init__(self) -> None:
+        self.actions: Counter[str] = Counter()
+        self.invalid = 0
+        self.longest_run = self._run = 0
+        self._last = None
 
-class FastControlLoop:
-    """Dedicated 60+ Hz capture -> RPC -> control thread decoupled from GUI Pillow rendering."""
+    def update(self, tel: dict[str, Any]) -> None:
+        """Count one model result. Invalid outputs and resets break a streak."""
+        action = tel.get("chosen_action_name")
+        if not tel.get("recommendation_valid", True) or not isinstance(action, str) or not action:
+            self.invalid += 1
+            self._last = None
+            return
+        self.actions[action] += 1
+        self._run = self._run + 1 if self._last == action and tel.get("tick_idx") != 0 else 1
+        self._last = action
+        self.longest_run = max(self.longest_run, self._run)
 
-    def __init__(
-        self,
-        source_factory: Callable[[], ScreenCaptureSource | VideoFrameSource],
-        client: Any,
-        controller: DesktopController,
-        *,
-        model_hz: float,
-        mode: str,
-        horizon: int,
-        sample_steps: int,
-        want_imagined_rgb: bool,
-        macro: CampaignMacroBrain | None = None,
-    ) -> None:
-        self._source_factory = source_factory
-        self._client = client
-        if hasattr(client, "mark_worker_owned"):
-            client.mark_worker_owned()
-        self._controller = controller
-        self._macro = macro
-        self._min_dt = (1.0 / model_hz) if model_hz > 0.0 else 0.0
-        self._lock = threading.Lock()
-        self._stop = False
-        self._stop_done = False
-        self._paused = False
-        self._reset_req = False
-        self._reset_gen = 0
-        self._rewound_gen = 0
-        self._mode = mode
-        self._horizon = horizon
-        self._sample_steps = sample_steps
-        self._want_imag = want_imagined_rgb
-        self._frame: Any = None
-        self._tel: dict[str, Any] | None = None
-        self._imag: Any = None
-        self._src_frame: Any = None
-        self._err: str | None = None
-        self._hz: float = 0.0
-        self._status_note: str = ""
-        self._eof = False
-        self._thread = threading.Thread(target=self._run, name="folo-60hz-loop", daemon=True)
-        self._thread.start()
-
-    def set_options(
-        self,
-        *,
-        mode: str | None = None,
-        horizon: int | None = None,
-        paused: bool | None = None,
-        want_imag: bool | None = None,
-    ) -> None:
-        with self._lock:
-            if mode is not None:
-                self._mode = mode
-            if horizon is not None:
-                self._horizon = horizon
-            if paused is not None:
-                if paused and not self._paused:
-                    # Invalidate any in-flight pre-pause RPC and reset transient macro timers/OCR debounce.
-                    self._reset_gen += 1
-                    if self._macro is not None:
-                        self._macro.reset_runtime()
-                    self._controller.release_all()
-                self._paused = paused
-            if want_imag is not None:
-                self._want_imag = want_imag
-
-    def request_reset(self) -> None:
-        with self._lock:
-            self._reset_gen += 1
-            self._reset_req = True
-            self._tel = None
-            self._imag = None
-            self._src_frame = None
-            self._err = None
-            self._hz = 0.0
-            self._controller.release_all()
-
-    def toggle_macro(self) -> bool:
-        """Atomically toggle `CampaignMacroBrain`, invalidate any in-flight tick, and release keys."""
-        with self._lock:
-            if self._macro is None:
-                return False
-            on = self._macro.toggle_enabled()
-            self._reset_gen += 1
-            self._controller.release_all()
-            return on
-
-    def advance_macro_step(self) -> None:
-        snap: tuple[int, str, list[str]] | None = None
-        with self._lock:
-            if self._macro is not None:
-                self._macro.advance_step(persist=False)
-                snap = self._macro.snapshot_progress()
-                self._reset_gen += 1
-                self._controller.release_all()
-        if snap is not None and self._macro is not None:
-            self._macro.persist_progress(*snap)
-
-    def prev_macro_step(self) -> None:
-        snap: tuple[int, str, list[str]] | None = None
-        with self._lock:
-            if self._macro is not None:
-                self._macro.prev_step(persist=False)
-                snap = self._macro.snapshot_progress()
-                self._reset_gen += 1
-                self._controller.release_all()
-        if snap is not None and self._macro is not None:
-            self._macro.persist_progress(*snap)
-
-    def consume_rewound_gen(self, last_seen: int) -> int:
-        with self._lock:
-            return self._rewound_gen if self._rewound_gen != last_seen else last_seen
-
-    def snapshot(self) -> tuple[Any, dict[str, Any] | None, Any, Any, str | None, float, str, bool]:
-        with self._lock:
-            return (
-                self._frame, self._tel, self._imag, self._src_frame,
-                self._err, self._hz, self._status_note, self._eof,
-            )
-
-    def stop(self) -> None:
-        with self._lock:
-            if self._stop_done:
-                return
-            self._stop_done = True
-            self._stop = True
-        self._controller.close()
-        self._thread.join(timeout=2.5)
-        if self._thread.is_alive() and hasattr(self._client, "terminate_process"):
-            self._client.terminate_process(wait_timeout=1.0)
-            self._thread.join(timeout=2.0)
-        if hasattr(self._client, "wait_or_terminate"):
-            self._client.wait_or_terminate(graceful_timeout=2.0)
-
-    def _run(self) -> None:
-        src = None
-        ext = LiveSignalExtractor()
-        ema_dt = 0.0
-        was_paused = False
-        last_video_frame: Any = None
-        try:
-            try:
-                src = self._source_factory()
-            except Exception as exc:
-                msg = f"Capture init failed: {exc}"
-                with self._lock:
-                    self._err = msg
-                    self._status_note = msg
-                    self._eof = True
-                return
-            while True:
-                t_loop = time.perf_counter()
-                with self._lock:
-                    if self._stop:
-                        break
-                    paused = self._paused
-                    do_reset = self._reset_req
-                    self._reset_req = False
-                    job_gen = self._reset_gen
-                    mode = self._mode
-                    horizon = self._horizon
-                    steps = self._sample_steps
-                    want_imag = self._want_imag
-
-                self._controller.poll_global_hotkeys()
-                if do_reset:
-                    ext.reset()
-                    if self._macro is not None:
-                        self._macro.reset_runtime()
-                    ema_dt = 0.0
-                    last_video_frame = None
-                    self._controller.release_all()
-                    with contextlib.suppress(Exception):
-                        self._client.reset()
-                if paused:
-                    was_paused = True
-                    self._controller.release_all()
-                    time.sleep(0.015)
-                    continue
-                if was_paused:
-                    was_paused = False
-                    if isinstance(src, VideoFrameSource):
-                        src.reset_clock()
-
-                try:
-                    fr = src.read_frame_realtime() if isinstance(src, VideoFrameSource) else src.read_frame()
-                    note = src.status_note
-                except Exception as exc:
-                    fr, note = None, f"Capture error: {exc}"
-                self._controller.set_target_hwnd(getattr(src, "target_hwnd", None))
-                if isinstance(src, VideoFrameSource) and src.consume_rewound():
-                    ext.reset()
-                    if self._macro is not None:
-                        self._macro.reset_runtime()
-                    ema_dt = 0.0
-                    last_video_frame = None
-                    with self._lock:
-                        self._rewound_gen += 1
-                        self._tel = None
-                        self._imag = None
-                        self._src_frame = None
-                        self._controller.release_all()
-                    with contextlib.suppress(Exception):
-                        self._client.reset()
-                if fr is None:
-                    self._controller.release_all()
-                    if isinstance(src, VideoFrameSource) and not src.loop:
-                        with self._lock:
-                            self._eof = True
-                        break
-                    with self._lock:
-                        self._status_note = note
-                    time.sleep(0.01)
-                    continue
-                # Do not advance model state or re-infer on duplicate cached frames from real-time video replay.
-                if isinstance(src, VideoFrameSource) and fr is last_video_frame:
-                    time.sleep(0.004)
-                    continue
-                if isinstance(src, VideoFrameSource):
-                    last_video_frame = fr
-                # Publish captured frame immediately so the HUD viewport renders smoothly even during slow MPC.
-                with self._lock:
-                    if not self._stop:
-                        self._frame = fr
-                        self._status_note = note
-
-                try:
-                    fr_rgb = np.asarray(fr, dtype=np.uint8)
-                    hp, mana, act, flow, _ = ext.update(fr_rgb)
-                    fa, rx = _infer_flags_for_mode(mode, mode == "fast")
-                    t0 = time.perf_counter()
-                    infer_kw: dict[str, Any] = {
-                        "hp_pct": hp,
-                        "mana_pct": mana,
-                        "obs_action": act,
-                        "obs_flow": flow,
-                        "want_imagined_rgb": want_imag and mode == "mpc",
-                        "fast_actor_only": fa,
-                        "horizon": horizon,
-                        "sample_steps": steps,
-                    }
-                    if rx:
-                        infer_kw["reflex_only"] = True
-                    tel, imag = self._client.infer(fr, **infer_kw)
-                    pending_scan = None
-                    if self._macro is not None and isinstance(tel, dict):
-                        det_boxes = tel.get("cur_boxes") if isinstance(tel.get("cur_boxes"), list) else None
-                        pending_scan = self._macro.prepare_scan(fr_rgb, det_boxes=det_boxes, async_ocr=True)
-                    dt = max(1e-4, time.perf_counter() - t0)
-                    ema_dt = dt if ema_dt <= 0.0 else (0.80 * ema_dt + 0.20 * dt)
-                    progress_to_save: tuple[int, str, list[str]] | None = None
-                    with self._lock:
-                        stale = (job_gen != self._reset_gen) or self._reset_req or self._stop or self._paused
-                        if not stale:
-                            if self._macro is not None:
-                                tel, progress_to_save = self._macro.commit_scan_and_decide(
-                                    pending_scan, tel, obs_flow_speed=flow,
-                                )
-                            self._frame = fr
-                            self._tel = tel
-                            self._imag = imag
-                            self._src_frame = fr
-                            self._err = None
-                            self._hz = 1.0 / ema_dt
-                            self._status_note = note
-                            self._controller.apply(tel)
-                    if progress_to_save is not None and self._macro is not None:
-                        self._macro.persist_progress(*progress_to_save)
-                except Exception as exc:
-                    self._controller.release_all()
-                    with self._lock:
-                        stale = (job_gen != self._reset_gen) or self._reset_req or self._stop
-                        if not stale:
-                            self._frame = fr
-                            self._err = str(exc)
-                            self._status_note = note
-                    time.sleep(0.02)
-
-                if self._min_dt > 0.0:
-                    rem = self._min_dt - (time.perf_counter() - t_loop)
-                    if rem > 0.0005:
-                        time.sleep(rem)
-        finally:
-            self._controller.release_all()
-            if src is not None:
-                with contextlib.suppress(Exception):
-                    src.close()
-            if hasattr(self._client, "shutdown_rpc"):
-                self._client.shutdown_rpc()
+    def report(self) -> dict[str, Any]:
+        """Return the action histogram and entropy in bits, excluding rejected outputs."""
+        n = sum(self.actions.values())
+        return {
+            "valid": n,
+            "invalid": self.invalid,
+            "actions": dict(self.actions),
+            "longest_run": self.longest_run,
+            "dominant_fraction": max(self.actions.values(), default=0) / n if n else None,
+            "entropy_bits": sum((k / n) * math.log2(n / k) for k in self.actions.values()) if n else None,
+        }
 
 
 def run_headless(
@@ -468,10 +210,11 @@ def run_headless(
         raise SystemExit(f"--headless-out cannot overwrite input --video file: {args.headless_out}")
     src = source if source is not None else VideoFrameSource(args.video, loop=False)
     rec: Mp4Recorder | None = recorder
+    audit = PolicyAudit() if getattr(args, "policy_audit", False) else None
     mode = getattr(args, "mode", None) or ("fast" if getattr(args, "fast_actor_only", False) else "mpc")
     build = get_build(getattr(args, "build", None)) if getattr(args, "build", None) else None
     build_note = format_build_note(build, int(getattr(args, "level", 45) or 45))
-    macro = build_macro_from_args(args)
+    macro = build_macro_from_args(args, clock=lambda: fi / src_fps)
     show_cursor = not bool(getattr(args, "no_cursor", False))
     try:
         ext, hud = LiveSignalExtractor(), HudRenderer(client.ready)
@@ -512,6 +255,8 @@ def run_headless(
                 if rx:
                     infer_kw["reflex_only"] = True
                 tel, imag = client.infer(frame, **infer_kw)
+                if audit is not None:
+                    audit.update(tel)
                 if macro is not None:
                     tel = macro.apply(fr_rgb, tel, obs_flow_speed=flow)
                 infer_frame = frame
@@ -526,6 +271,7 @@ def run_headless(
                     fast_actor_ui=fa,
                     mode_ui=mode,
                     control_status="DRY-RUN" if show_cursor else "READ-ONLY",
+                    preview_time=fi / src_fps,
                     show_cursor=show_cursor,
                     build_note=build_note,
                     macro_note=macro.format_objective_note() if (macro is not None and macro.enabled) else "",
@@ -539,8 +285,37 @@ def run_headless(
                 rec.close()
         finally:
             src.close()
+    if audit is not None:
+        print(json.dumps({"policy_audit": audit.report()}, sort_keys=True), flush=True)
     if recorder is None and rec is not None:
         print(f"Saved headless live Co-Pilot HUD ({rec.frames} frames @ {out_fps} FPS) -> {args.headless_out}", flush=True)
+
+
+def _terminal_key() -> str:
+    """Read a campaign command only from the operator's interactive console."""
+    if not sys.stdin or not sys.stdin.isatty():
+        return ""
+    if sys.platform == "win32":
+        import msvcrt
+
+        if not msvcrt.kbhit():
+            return ""
+        key = msvcrt.getwch()
+        if key in ("\0", "\xe0"):
+            msvcrt.getwch()  # Discard the scan code of a function key.
+            return ""
+        return key.lower()
+    import select
+
+    return sys.stdin.readline().strip().lower() if select.select([sys.stdin], [], [], 0)[0] else ""
+
+
+def _terminal_campaign(runner: FastControlLoop) -> None:
+    key = _terminal_key()
+    if key == "n":
+        runner.advance_macro_step()
+    elif key == "g":
+        runner.prev_macro_step()
 
 
 def run_no_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
@@ -567,12 +342,16 @@ def run_no_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
         f"(F8=Arm/Disarm, F9/Esc=Kill, Ctrl+C=Quit)",
         flush=True,
     )
+    if macro is not None and sys.stdin and sys.stdin.isatty():
+        print("In this terminal, N advances a step and G goes back." + ("" if sys.platform == "win32" else " Press Enter to confirm."), flush=True)
     last_print = 0.0
     try:
         while True:
             # Poll global F8/F9/Esc at ~40 Hz on the main thread even if RPC is temporarily blocked.
             controller.poll_global_hotkeys()
-            _, tel, _, _, err, hz, _, eof = runner.snapshot()
+            if macro is not None:
+                _terminal_campaign(runner)
+            _, tel, _, _, err, hz, note, eof = runner.snapshot()
             now = time.monotonic()
             if eof:
                 if err:
@@ -586,12 +365,15 @@ def run_no_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
                     ctrl = tel.get("control") if isinstance(tel.get("control"), dict) else {}
                     md = tel.get("macro") if isinstance(tel.get("macro"), dict) else None
                     m_tag = f" | MACRO={md.get('state', '-')}" if md else ""
+                    sensor = "SCREEN ONLY" if tel.get("screen_only") else f"DET {tel.get('detect_ms', 0.0):4.1f}ms"
                     print(
-                        f"[tick {tel.get('tick_idx', 0):5d}] {hz:5.1f} Hz | DET {tel.get('detect_ms', 0.0):4.1f}ms | "
+                        f"[tick {tel.get('tick_idx', 0):5d}] {hz:5.1f} Hz | {sensor} | "
                         f"{tel.get('chosen_action_name', '-'):15s} | aim=({ctrl.get('aim_x', 0.5):.2f},{ctrl.get('aim_y', 0.46):.2f})"
                         f"{m_tag} | {controller.status_label}",
                         flush=True,
                     )
+                elif note:
+                    print(f"[wait] {note}", flush=True)
             time.sleep(0.025)
     except KeyboardInterrupt:
         pass
@@ -703,7 +485,7 @@ def run_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
                 raw = read_clipboard_text(tk_root=root)
                 active_b = build if build is not None else get_build(None)
                 if raw and "rarity:" in raw.lower():
-                    ev_item = score_item_for_build(raw, active_b)
+                    ev_item = score_item_for_build(raw, active_b, level=args.level)
                     st["item_note"] = ev_item.summary
                 else:
                     st["item_note"] = "Hover a PoE2 item and press Ctrl+C first, then press [C] to score"
@@ -822,6 +604,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Real-Time 60+ Hz FOLO-Omni PoE2 Co-Pilot HUD, Controller & Build Advisor."
     )
     for flag, kw in (
+        ("--native-window", dict(action="store_true", help="Use Windows Graphics Capture on a borderless game window")),
         ("--window", dict(default=None, help="Window title substring (default: 'Path of Exile 2')")),
         ("--monitor", dict(type=int, default=None, help="Monitor index (1-based)")),
         ("--region", dict(default=None, help="Screen region x,y,w,h")),
@@ -837,6 +620,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ("--tensor-cores", dict(action="store_true")),
         ("--full-encode-prior", dict(action="store_true")),
         ("--mode", dict(choices=["reflex", "hybrid", "fast", "mpc"], default=None, help="Engine mode (reflex/hybrid=60+ Hz)")),
+        ("--encounter-q", dict(type=int, choices=(0, 1, 2, 3), default=0,
+                              help="Blend 1 to 3 enemy-layout Q critics from the model folder (0 disables)")),
+        ("--enemy-proposals", dict(action="store_true", help="Allow motion-confirmed weak enemy boxes on the Riverbank (requires a matching engine)")),
         ("--reflex-stride", dict(type=int, default=15, help="System-2 world-model refresh period in hybrid mode")),
         ("--horizon", dict(type=int, default=2, choices=[1, 2, 3, 4])),
         ("--sample-steps", dict(type=int, default=2, choices=[1, 2, 3, 4, 5, 6, 7, 8])),
@@ -846,6 +632,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ("--out-fps", dict(type=int, default=0, help="Override headless MP4 output FPS (0 = match input video)")),
         ("--record", dict(type=Path, default=None)),
         ("--headless-out", dict(type=Path, default=None)),
+        ("--policy-audit", dict(action="store_true", help="Report action diversity before campaign overrides on headless video replay")),
         ("--max-frames", dict(type=int, default=0)),
         ("--enable-control", dict(action="store_true", help="Enable opt-in Windows SendInput control (disarmed until F8)")),
         ("--move-style", dict(choices=["wasd", "click"], default=None, help="Movement style for live control")),
@@ -855,8 +642,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ("--level", dict(type=int, default=45, help="Character level (1..100) for passive-tree guidance")),
         ("--list-builds", dict(action="store_true", help="List curated current-meta PoE2 SSF builds and exit")),
         ("--score-item", dict(type=Path, default=None, help="Score a PoE2 Ctrl+C item text file against --build and exit")),
+        ("--equipped", dict(type=Path, help="Compare --score-item with this equipped quarterstaff text (Monk Lv1–19)")),
         ("--campaign", dict(action="store_true", help="Enable two-layer Campaign Macro-Brain (navigation, loot, unstuck, respawn, Acts 1-6)")),
         ("--act", dict(type=int, default=None, help="Start/jump Campaign Macro-Brain to Act 1..6 (implies --campaign)")),
+        ("--follow-trail", dict(type=Path, help="Follow a Riverbank corner-map route (.npz)")),
+        ("--reverse-trail", dict(action="store_true", help="Return along --follow-trail in reverse order")),
         ("--campaign-step", dict(default=None, help="Start/jump Campaign Macro-Brain to a specific step id (implies --campaign)")),
         ("--campaign-state", dict(type=Path, default=None, help="Path to persist campaign progress JSON (implies --campaign)")),
         ("--campaign-ocr", dict(action="store_true", help="Enable optional non-blocking pytesseract zone-header OCR auto-advance (implies --campaign)")),
@@ -887,9 +677,29 @@ def validate_cli_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> 
             find_step_by_id(load_campaign_steps(), args.campaign_step)
         except ValueError as exc:
             ap.error(str(exc))
+    if args.reverse_trail and not args.follow_trail:
+        ap.error("--reverse-trail requires --follow-trail")
+    if args.follow_trail:
+        if args.campaign_step != "a1_riverbank" or args.build != "ice_strike_monk" or args.move_style != "wasd":
+            ap.error("--follow-trail requires --campaign-step a1_riverbank --build ice_strike_monk --move-style wasd")
+        for other in (args.campaign_state, args.headless_out, args.record):
+            if other is not None and paths_refer_to_same_file(args.follow_trail, other):
+                ap.error("--follow-trail cannot share a path with campaign state or an output")
+        try:
+            args.map_guide = MapTrail.load(args.follow_trail, reverse=args.reverse_trail)
+        except ValueError as exc:
+            ap.error(str(exc))
     c_state = getattr(args, "campaign_state", None)
     if c_state is not None and c_state.is_dir():
         ap.error(f"--campaign-state must be a file path, not a directory: {c_state}")
+    if getattr(args, "equipped", None) is not None:
+        if args.score_item is None:
+            ap.error("--equipped requires --score-item")
+        if not args.equipped.is_file():
+            ap.error(f"--equipped file not found: {args.equipped}")
+        profile = get_build(args.build).get("starter") or {}
+        if args.level > profile.get("max_level", 0):
+            ap.error("--equipped requires --build ice_strike_monk --level 1..19")
     if getattr(args, "score_item", None) is not None and not args.score_item.is_file():
         ap.error(f"--score-item file not found: {args.score_item}")
     if getattr(args, "list_builds", False) or getattr(args, "list_campaign", False) or getattr(args, "score_item", None) is not None:
@@ -908,6 +718,8 @@ def validate_cli_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> 
             args.mode = "hybrid"
         else:
             args.mode = "mpc"
+    if args.encounter_q and (args.mode == "mpc" or args.value_head):
+        ap.error("--encounter-q needs an actor-critic and reflex, hybrid or fast mode")
     if args.model_hz is None:
         args.model_hz = 60.0 if args.mode in ("reflex", "hybrid") else 4.0
     if args.mode == "hybrid" and args.reflex_stride < 2:
@@ -934,6 +746,10 @@ def validate_cli_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> 
             parse_region_arg(args.region)
         except ValueError as exc:
             ap.error(str(exc))
+    if args.policy_audit and args.headless_out is None:
+        ap.error("--policy-audit requires --headless-out")
+    if args.native_window and (args.monitor is not None or args.region is not None or args.video):
+        ap.error("--native-window requires a window source")
     if args.enable_control and (args.monitor is not None or args.region is not None):
         ap.error("--enable-control requires --window <title> capture so inputs are bound strictly to the captured window")
     if args.monitor is not None and args.monitor < 1:
@@ -955,6 +771,11 @@ def main() -> None:
             b = get_build(bid)
             print(f"  {bid:24s} | {tier:15s} | {name} ({b.get('ascendancy', '')})")
             print(f"    Tree (Lv{args.level}): {get_passive_recommendation(b, args.level)}")
+            early = b.get("starter") or {}
+            if args.level <= early.get("max_level", 0):
+                print("    Starter bindings · " + " · ".join(
+                    f"{x['bind']} {x['gem']}" for x in early["skill_links"]
+                ))
         return
     if args.list_campaign:
         for st in load_campaign_steps():
@@ -966,9 +787,15 @@ def main() -> None:
         return
     if args.score_item is not None:
         b = get_build(args.build)
-        ev = score_item_for_build(args.score_item.read_text(encoding="utf-8"), b)
+        try:
+            ev = score_item_for_build(
+                args.score_item.read_text(encoding="utf-8-sig"), b, level=args.level,
+                equipped=args.equipped.read_text(encoding="utf-8-sig") if args.equipped else None,
+            )
+        except (OSError, ValueError) as exc:
+            ap.error(str(exc))
         print(ev.summary)
-        if ev.highlights:
+        if ev.highlights and args.level > (b.get("starter") or {}).get("max_level", 0):
             print("  Strengths:", ", ".join(ev.highlights))
         if ev.missing:
             print("  Missing key mods:", ", ".join(ev.missing))

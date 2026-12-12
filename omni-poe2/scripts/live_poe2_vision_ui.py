@@ -3,11 +3,12 @@
 
 STRICT BOUNDARIES:
 - Reads ONLY RGB screen pixels (zero game memory reading, zero DLL injection, zero hooking).
-- Runs in < 3 ms CPU per frame using pure NumPy + Pillow (optional OCR hook if installed).
+- Runs in < 0.5 ms CPU per frame using pure NumPy + Pillow (optional OCR hook if installed).
 """
 
 from __future__ import annotations
 
+import functools
 import math
 from dataclasses import dataclass, field
 from typing import Any
@@ -74,7 +75,8 @@ def _norm_vec(dx: float, dy: float) -> tuple[float, float]:
 def _ensure_rgb(frame_pil_or_rgb: Image.Image | np.ndarray) -> np.ndarray | None:
     """Validate and convert PIL/ndarray input to a 3-channel uint8 RGB array (slicing alpha if RGBA)."""
     if isinstance(frame_pil_or_rgb, Image.Image):
-        arr = np.asarray(frame_pil_or_rgb.convert("RGB"), dtype=np.uint8)
+        frame = frame_pil_or_rgb
+        arr = np.asarray(frame if frame.mode == "RGB" else frame.convert("RGB"), dtype=np.uint8)
     else:
         arr = np.asarray(frame_pil_or_rgb)
         if arr.ndim != 3 or arr.shape[2] < 3:
@@ -92,12 +94,43 @@ def _downsample_rgb(raw_rgb: np.ndarray, target_w: int = 320, target_h: int = 18
     return raw_rgb[::sh, ::sw]
 
 
+def _u8_sub_gt(a: np.ndarray, b: np.ndarray, thresh: int) -> np.ndarray:
+    """Return `(a.astype(int16) - b.astype(int16)) > thresh` for uint8 arrays."""
+    if a.dtype == np.uint8 and b.dtype == np.uint8 and 0 <= thresh <= 254:
+        t = np.uint8(thresh)
+        return (a > t) & ((a - t) > b)
+    return (a.astype(np.int16) - b) > thresh
+
+
+def _u8_sub_ge(a: np.ndarray, b: np.ndarray, thresh: int) -> np.ndarray:
+    """Return `(a.astype(int16) - b.astype(int16)) >= thresh` for uint8 arrays."""
+    if a.dtype == np.uint8 and b.dtype == np.uint8 and 0 <= thresh <= 255:
+        t = np.uint8(thresh)
+        return (a >= t) & ((a - t) >= b)
+    return (a.astype(np.int16) - b) >= thresh
+
+
+def _channel_sum(patch: np.ndarray) -> np.ndarray:
+    """Compute `r + g + b` as int16 on an `(H, W, 3)` uint8 crop."""
+    s = patch[:, :, 0].astype(np.int16)
+    s += patch[:, :, 1]
+    s += patch[:, :, 2]
+    return s
+
+
+def _channel_sat(patch: np.ndarray) -> np.ndarray:
+    """Compute `max(r, g, b) - min(r, g, b)` as uint8 on an `(H, W, 3)` uint8 crop."""
+    r, g, b = patch[:, :, 0], patch[:, :, 1], patch[:, :, 2]
+    hi = np.maximum(np.maximum(r, g), b)
+    lo = np.minimum(np.minimum(r, g), b)
+    hi -= lo
+    return hi
+
+
 def detect_death_screen(rgb: np.ndarray) -> tuple[bool, tuple[float, float]]:
     """Detect PoE2's dark desaturated death overlay + crimson banner & Resurrect button.
 
-    Designed conservatively to avoid false positives in dark boss arenas: requires BOTH
-    widespread low-saturation dim surroundings AND a bright crimson centered death banner
-    band above the central Resurrect button region (`y in [0.32..0.46]`, `x in [0.32..0.68]`).
+    Check two layouts separately so a detected banner always selects its own button.
     """
     arr = _ensure_rgb(rgb)
     if arr is None:
@@ -105,27 +138,89 @@ def detect_death_screen(rgb: np.ndarray) -> tuple[bool, tuple[float, float]]:
     h, w = arr.shape[:2]
     if h < 90 or w < 160:
         return False, (0.50, 0.62)
-    f = arr.astype(np.float32) / 255.0
-    r, g, b = f[:, :, 0], f[:, :, 1], f[:, :, 2]
 
-    # Banner region: PoE2 renders bold red/crimson "YOU HAVE DIED" across center-upper third.
+    # The Riverbank layout shows thin red lettering near 68% of the screen,
+    # with a separate gold checkpoint label and empty left orb. Requiring all
+    # three avoids treating red spell effects or an empty flask as a button.
+    p1 = arr[round(0.66 * h):round(0.702 * h), round(0.416 * w):round(0.584 * w)]
+    tr, tg, tb = p1[:, :, 0], p1[:, :, 1], p1[:, :, 2]
+    # Exact uint8 equivalents: r/255 > 0.38 <-> r >= 97, (r-g)/255 > 0.23 <-> r-g >= 59, (r-b)/255 > 0.20 <-> r-b >= 52.
+    letters = (tr >= 97) & _u8_sub_ge(tr, tg, 59) & _u8_sub_ge(tr, tb, 52)
+    l_frac = float(np.count_nonzero(letters)) / max(1, letters.size)
+    if 0.04 <= l_frac <= 0.35 and float(np.count_nonzero(letters.any(axis=0))) / max(1, letters.shape[1]) >= 0.28:
+        p2 = arr[round(0.732 * h):round(0.757 * h), round(0.445 * w):round(0.58 * w)]
+        qr, qg, qb = p2[:, :, 0], p2[:, :, 1], p2[:, :, 2]
+        gold = (qr >= 125) & (qg >= 103) & _u8_sub_ge(qr, qb, 13)
+        g_frac = float(np.count_nonzero(gold)) / max(1, gold.size)
+        if 0.025 <= g_frac <= 0.42 and float(np.count_nonzero(gold.any(axis=0))) / max(1, gold.shape[1]) >= 0.14:
+            if float(tr.mean()) < 76.5:
+                p3 = arr[round(0.865 * h):round(0.94 * h), round(0.044 * w):round(0.068 * w)]
+                life_frac = float(np.count_nonzero(_u8_sub_ge(p3[:, :, 0], p3[:, :, 2], 31))) / max(1, p3.shape[0] * p3.shape[1])
+                if life_frac < 0.08:
+                    return True, (0.512, 0.744)
+
+    # Alternate layout with the death banner across the center-upper third.
     by0, by1 = int(h * 0.30), int(h * 0.48)
     bx0, bx1 = int(w * 0.30), int(w * 0.70)
-    br, bg, bb = r[by0:by1, bx0:bx1], g[by0:by1, bx0:bx1], b[by0:by1, bx0:bx1]
-    red_banner = (br > 0.55) & (br > bg * 1.9 + 0.12) & (br > bb * 1.9 + 0.12)
-    banner_frac = float(red_banner.mean())
+    bp = arr[by0:by1, bx0:bx1]
+    br = bp[:, :, 0]
+    bright_r = br >= 141  # br / 255 > 0.55
+    min_banner_px = 0.035 * br.size
+    if np.count_nonzero(bright_r) < min_banner_px:
+        return False, (0.50, 0.62)
+    br10 = br.astype(np.int16) * 10
+    # br/255 > bg/255 * 1.9 + 0.12  <=>  10 * br > 19 * bg + 306  <=>  10 * br >= 19 * bg + 307
+    red_banner = bright_r & (br10 >= bp[:, :, 1].astype(np.int16) * 19 + 307) & (br10 >= bp[:, :, 2].astype(np.int16) * 19 + 307)
+    if np.count_nonzero(red_banner) < min_banner_px:
+        return False, (0.50, 0.62)
+    # A compact crimson boss telegraph can cover the same area as the
+    # lettering at low resolution. A banner spans multiple words, and a
+    # live red orb contradicts a checkpoint prompt on either layout.
+    if np.count_nonzero(red_banner.any(axis=0)) < 0.40 * br.shape[1]:
+        return False, (0.50, 0.62)
+    orb = arr[round(0.865*h):round(0.94*h), round(0.044*w):round(0.068*w)]
+    if _u8_sub_ge(orb[:, :, 0], orb[:, :, 2], 31).mean() >= 0.08:
+        return False, (0.50, 0.62)
 
     # Outer frame saturation check (death screen heavily desaturates/dims the game world).
-    top_l = f[int(h * 0.08):int(h * 0.26), int(w * 0.06):int(w * 0.28)]
-    sat = float((top_l.max(axis=2) - top_l.min(axis=2)).mean())
-    lum = float(top_l.mean())
+    top_l = arr[int(h * 0.08):int(h * 0.26), int(w * 0.06):int(w * 0.28)]
+    sat = float(_channel_sat(top_l).mean()) / 255.0
+    if sat > 0.16:
+        return False, (0.50, 0.62)
+    lum = float(top_l.mean()) / 255.0
+    if lum > 0.24:
+        return False, (0.50, 0.62)
 
     # Button region around center-lower (x in [0.38..0.62], y in [0.56..0.68]) has framed UI contrast.
-    btn = f[int(h * 0.56):int(h * 0.68), int(w * 0.38):int(w * 0.62)]
-    btn_bright = float((btn.mean(axis=2) > 0.30).mean())
+    btn = arr[int(h * 0.56):int(h * 0.68), int(w * 0.38):int(w * 0.62)]
+    btn_bright = float(np.count_nonzero(_channel_sum(btn) >= 230)) / max(1, btn.shape[0] * btn.shape[1])
+    return (0.02 <= btn_bright <= 0.65), (0.50, 0.62)
 
-    is_dead = banner_frac >= 0.035 and sat <= 0.16 and lum <= 0.24 and 0.02 <= btn_bright <= 0.65
-    return is_dead, (0.50, 0.62)
+
+def checkpoint_map_open(rgb: np.ndarray) -> bool:
+    """Recognize the checkpoint travel overlay, which leaves both orbs visible."""
+    h, w = rgb.shape[:2]
+    # Short-circuit on the header's red channel before scanning any other region.
+    plate = rgb[int(0.012 * h):int(0.042 * h), int(0.448 * w):int(0.552 * w)]
+    r, g, b = plate[:, :, 0], plate[:, :, 1], plate[:, :, 2]
+    if np.count_nonzero(r > 126) < r.size * 0.32:
+        return False
+    gold = (r > 126) & (g > 92) & _u8_sub_gt(r, b, 38)
+    if np.count_nonzero(gold) < r.size * 0.32:
+        return False
+    # The boss bar and arrival banners do not have a red close button.
+    close = rgb[int(0.013 * h):int(0.044 * h), int(0.624 * w):int(0.643 * w)]
+    cr, cg, cb = close[:, :, 0], close[:, :, 1], close[:, :, 2]
+    # Chroma subsampling spreads a small button into a dimmer red patch.
+    red = (cr > 54) & _u8_sub_gt(cr, cg, 19) & _u8_sub_gt(cr, cb, 19)
+    if np.count_nonzero(red) < max(1, 0.035 * red.size):
+        return False
+    # A nearly full boss bar can span the button region below a gold crown.
+    # The actual close button sits apart from the gold title on a dark panel.
+    gap = rgb[int(0.013 * h):int(0.044 * h), int(0.568 * w):int(0.612 * w)]
+    gr, gg, gb = gap[:, :, 0], gap[:, :, 1], gap[:, :, 2]
+    strip = (gr > 65) & _u8_sub_gt(gr, gg, 35) & _u8_sub_gt(gr, gb, 35)
+    return not np.any(np.count_nonzero(strip, axis=1) > 0.75 * strip.shape[1])
 
 
 def detect_menu_or_dialog(rgb: np.ndarray) -> tuple[bool, bool]:
@@ -136,25 +231,93 @@ def detect_menu_or_dialog(rgb: np.ndarray) -> tuple[bool, bool]:
     h, w = arr.shape[:2]
     if h < 90 or w < 160:
         return False, False
-    f = arr.astype(np.float32) / 255.0
+
+    if checkpoint_map_open(arr):
+        return True, False
+
     # Right-half solid dark inventory panel check (uniform low-variance slate panel across x in [0.58..0.96]).
-    rp = f[int(h * 0.18):int(h * 0.78), int(w * 0.58):int(w * 0.96)]
-    r_lum = rp.mean(axis=2)
-    r_sat = rp.max(axis=2) - rp.min(axis=2)
-    # Inventory / stash / vendor panels have large uniform dark-brown/slate grids with crisp golden/grey borders.
-    panel_dark = float(((r_lum >= 0.04) & (r_lum <= 0.18) & (r_sat <= 0.08)).mean())
-    r_std = float(r_lum.std())
-    menu_open = panel_dark >= 0.82 and r_std <= 0.055
+    rp = arr[int(h * 0.18):int(h * 0.78), int(w * 0.58):int(w * 0.96)]
+    r_sum = _channel_sum(rp)
+    n_rp = max(1, r_sum.size)
+    r_std = float(r_sum.std(dtype=np.float32)) / 765.0
+
+    # The blue-tinted beach is often as dark as an inventory. Preserve uniform slate detection
+    # and also look for the warm, framed header over the real, high-contrast inventory grid.
+    cool = float(np.count_nonzero(_u8_sub_gt(rp[:, :, 2], rp[:, :, 0], 6))) / n_rp
+    menu_open = False
+    if r_std <= 0.055:
+        if cool < 0.72 or r_std < 0.018:
+            lum_ok = (r_sum >= 31) & (r_sum <= 137)
+            if np.count_nonzero(lum_ok) >= 0.82 * n_rp:
+                r_sat = _channel_sat(rp)
+                menu_open = (float(np.count_nonzero(lum_ok & (r_sat <= 20))) / n_rp) >= 0.82
+    elif cool < 0.60:
+        if (float(np.count_nonzero(r_sum <= 84)) / n_rp) > 0.20:
+            header = arr[:max(1, int(h * 0.09)), int(w * 0.68):]
+            n_hdr = max(1, header.shape[0] * header.shape[1])
+            warm_header = float(np.count_nonzero(_u8_sub_gt(header[:, :, 0], header[:, :, 2], 15))) / n_hdr
+            menu_open = warm_header > 0.035
+
+    # A centered stack of dark buttons separated by repeated horizontal gold rules
+    # is the pause menu. The blue scenery to either side remains visible.
+    if not menu_open:
+        pane = arr[int(0.23 * h):int(0.60 * h), int(0.427 * w):int(0.57 * w)]
+        pr, pg, pb = pane[:, :, 0], pane[:, :, 1], pane[:, :, 2]
+        n_pane = max(1, pr.size)
+        if (float(np.count_nonzero(pr > pb)) / n_pane) > 0.82 and float(pr.mean()) < 102.0:
+            gold_rows = (_u8_sub_gt(pr, pb, 16) & (pr > 47) & _u8_sub_gt(pg, pb, 6)).mean(axis=1)
+            bands = gold_rows > 0.74
+            if int(np.count_nonzero(bands[1:] & ~bands[:-1])) >= 4:
+                menu_open = True
+
+    if menu_open:
+        return True, False
 
     # NPC dialog box: wide dark framed parchment/slate strip in lower-center above skill bar.
-    dp = f[int(h * 0.62):int(h * 0.82), int(w * 0.24):int(w * 0.76)]
-    d_lum = dp.mean(axis=2)
-    d_sat = dp.max(axis=2) - dp.min(axis=2)
-    dialog_dark = float(((d_lum >= 0.03) & (d_lum <= 0.16) & (d_sat <= 0.07)).mean())
+    dp = arr[int(h * 0.62):int(h * 0.82), int(w * 0.24):int(w * 0.76)]
+    d_sum = _channel_sum(dp)
+    n_dp = max(1, d_sum.size)
+    d_lum_ok = (d_sum >= 23) & (d_sum <= 122)
+    if np.count_nonzero(d_lum_ok) < 0.72 * n_dp:
+        return False, False
+    d_sat = _channel_sat(dp)
+    if (float(np.count_nonzero(d_lum_ok & (d_sat <= 17))) / n_dp) < 0.72:
+        return False, False
     # Crisp bright text pixels inside dialog strip.
-    dialog_txt = float(((d_lum >= 0.55) & (d_sat <= 0.22)).mean())
-    dialog_open = (not menu_open) and dialog_dark >= 0.72 and (0.015 <= dialog_txt <= 0.22)
-    return menu_open, dialog_open
+    dialog_txt = float(np.count_nonzero((d_sum >= 421) & (d_sat <= 56))) / n_dp
+    return False, (0.015 <= dialog_txt <= 0.22)
+
+
+@functools.lru_cache(maxsize=8)
+def _minimap_geom(
+    mh: int, mw: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    cy, cx = mh * 0.5, mw * 0.5
+    yy, xx = np.mgrid[0:mh, 0:mw]
+    dx_grid = (xx - cx) / max(1.0, mw * 0.5)
+    dy_grid = (yy - cy) / max(1.0, mh * 0.5)
+    rad = np.hypot(dx_grid, dy_grid)
+    in_ring = (rad >= 0.14) & (rad <= 0.92)
+    near_ring = (rad >= 0.14) & (rad <= 0.50)
+    far_ring = (rad > 0.48) & (rad <= 0.92)
+    inv_rad = 1.0 / np.maximum(rad, 1e-4)
+    near_mat = np.zeros((8, mh * mw), dtype=np.float64)
+    far_mat = np.zeros((8, mh * mw), dtype=np.float64)
+    near_cnt = np.zeros(8, dtype=np.int32)
+    far_cnt = np.zeros(8, dtype=np.int32)
+    for i, (sx, sy) in enumerate(_SECTOR_DIRS):
+        cone = ((dx_grid * sx + dy_grid * sy) * inv_rad) >= 0.72
+        nc = (cone & near_ring).ravel()
+        fc = (cone & far_ring).ravel()
+        nc_sum = int(np.count_nonzero(nc))
+        fc_sum = int(np.count_nonzero(fc))
+        near_cnt[i] = nc_sum
+        far_cnt[i] = fc_sum
+        if nc_sum > 0:
+            near_mat[i] = nc.astype(np.float64) / nc_sum
+        if fc_sum > 0:
+            far_mat[i] = fc.astype(np.float64) / fc_sum
+    return dx_grid, dy_grid, in_ring, near_mat, far_mat, near_cnt, far_cnt
 
 
 def analyze_minimap(
@@ -184,44 +347,40 @@ def analyze_minimap(
     if mh < 24 or mw < 24:
         return MinimapAnalysis()
 
-    f = crop.astype(np.float32) / 255.0
-    r, g, b = f[:, :, 0], f[:, :, 1], f[:, :, 2]
-    lum = 0.299 * r + 0.587 * g + 0.114 * b
-    sat = f.max(axis=2) - f.min(axis=2)
+    r, g, b = crop[:, :, 0], crop[:, :, 1], crop[:, :, 2]
+    # Exact scaled luminance: 299*r + 587*g + 114*b = 255000 * lum
+    lum_i = r.astype(np.int32) * 299 + g.astype(np.int32) * 587 + b.astype(np.int32) * 114
+    sat_u = _channel_sat(crop)
 
     # PoE2 minimap walls render as crisp blue-grey / pale-white thin lines over dark translucent background.
-    wall_mask = (lum >= 0.36) & (lum <= 0.92) & (sat <= 0.30)
-    wall_frac = float(wall_mask.mean())
+    wall_mask = (lum_i >= 91800) & (lum_i <= 234600) & (sat_u <= 76)
+    wall_frac = float(np.count_nonzero(wall_mask)) / max(1, wall_mask.size)
     visible = 0.008 <= wall_frac <= 0.45
 
-    cy, cx = mh * 0.5, mw * 0.5
-    yy, xx = np.mgrid[0:mh, 0:mw]
-    dx_grid = (xx - cx) / max(1.0, mw * 0.5)
-    dy_grid = (yy - cy) / max(1.0, mh * 0.5)
-    rad = np.hypot(dx_grid, dy_grid)
-    in_ring = (rad >= 0.14) & (rad <= 0.92)
+    dx_grid, dy_grid, in_ring, near_mat, far_mat, near_cnt, far_cnt = _minimap_geom(mh, mw)
+    max_px = int(mh * mw * 0.12)
 
     def _marker_vec(mask: np.ndarray, min_px: int = 4) -> tuple[bool, float, float]:
         m = mask & in_ring
-        cnt = int(m.sum())
-        if cnt < min_px or cnt > int(mh * mw * 0.12):
+        cnt = int(np.count_nonzero(m))
+        if cnt < min_px or cnt > max_px:
             return False, 0.0, 0.0
-        # Weight closer markers slightly less than crisp edge icons, average centroid direction.
         vx = float(dx_grid[m].mean())
         vy = float(dy_grid[m].mean())
         nx, ny = _norm_vec(vx, vy)
         return (math.hypot(nx, ny) > 0.5), nx, ny
 
+    rb_diff = r.astype(np.int16) - b
     # Warm orange/amber doorway / zone exit icon on minimap.
-    orange_mask = (r > 0.72) & (g > 0.34) & (g < 0.72) & (b < 0.25) & ((r - b) > 0.48)
+    orange_mask = (r >= 184) & (g >= 87) & (g <= 183) & (b <= 63) & (rb_diff >= 123)
     has_exit, exit_dx, exit_dy = _marker_vec(orange_mask, min_px=2)
 
     # Bright cyan/blue waypoint or town portal icon on minimap.
-    blue_mask = (b > 0.68) & (g > 0.42) & (r < 0.30) & ((b - r) > 0.42)
+    blue_mask = (b >= 174) & (g >= 108) & (r <= 76) & (rb_diff <= -108)
     has_wp, wp_dx, wp_dy = _marker_vec(blue_mask, min_px=2)
 
     # Bright gold/yellow quest exclamation `!` / star icon on minimap.
-    quest_mask = (r > 0.80) & (g > 0.72) & (b < 0.30) & ((r - b) > 0.52)
+    quest_mask = (r >= 205) & (g >= 184) & (b <= 76) & (rb_diff >= 133)
     has_q, q_dx, q_dy = _marker_vec(quest_mask, min_px=2)
 
     # 8-sector fog-of-war frontier explorer:
@@ -229,22 +388,20 @@ def analyze_minimap(
     # at outer radius (unexplored area!).
     bx, by = _norm_vec(float(explore_bias[0]), float(explore_bias[1]))
     avx, avy = _norm_vec(float(avoid_dir[0]), float(avoid_dir[1])) if avoid_dir is not None else (0.0, 0.0)
-    near_ring = (rad >= 0.14) & (rad <= 0.50)
-    far_ring = (rad > 0.48) & (rad <= 0.92)
-    fog_mask = (lum <= 0.13) & (sat <= 0.10)
+    wall_flat = wall_mask.ravel().astype(np.float64)
+    fog_flat = ((lum_i <= 33150) & (sat_u <= 25)).ravel().astype(np.float64)
+
+    near_wall_vec = near_mat @ wall_flat
+    far_wall_vec = far_mat @ wall_flat
+    far_fog_vec = far_mat @ fog_flat
 
     best_score = -1e9
     best_dir = (bx, by) if math.hypot(bx, by) > 0.1 else _norm_vec(0.7, -0.7)
     scores: list[float] = []
-    for sx, sy in _SECTOR_DIRS:
-        # Cosine alignment inside a 60-degree cone around sector `(sx, sy)`.
-        cos_a = (dx_grid * sx + dy_grid * sy) / np.maximum(rad, 1e-4)
-        cone = cos_a >= 0.72
-        near_cone = cone & near_ring
-        far_cone = cone & far_ring
-        near_wall = float(wall_mask[near_cone].mean()) if near_cone.any() else 0.5
-        far_fog = float(fog_mask[far_cone].mean()) if far_cone.any() else 0.0
-        far_wall = float(wall_mask[far_cone].mean()) if far_cone.any() else 0.5
+    for i, (sx, sy) in enumerate(_SECTOR_DIRS):
+        near_wall = float(near_wall_vec[i]) if near_cnt[i] > 0 else 0.5
+        far_fog = float(far_fog_vec[i]) if far_cnt[i] > 0 else 0.0
+        far_wall = float(far_wall_vec[i]) if far_cnt[i] > 0 else 0.5
         bias_term = 0.16 * (sx * bx + sy * by)
         avoid_pen = 0.45 * max(0.0, sx * avx + sy * avy)
         # Prefer low near-wall blockage + moderate far-fog frontier + gentle explore bias.
@@ -329,12 +486,14 @@ def detect_world_interactables(
             y1 = min(h, max(y0 + 2, int((cy + 0.5 * bh_c) * h)))
             if x1 <= x0 or y1 <= y0:
                 continue
-            patch = arr[y0:y1, x0:x1].astype(np.float32) / 255.0
+            patch = arr[y0:y1, x0:x1]
             pr, pg, pb = patch[:, :, 0], patch[:, :, 1], patch[:, :, 2]
-            is_unique = float(((pr > 0.72) & (pg > 0.30) & (pg < 0.62) & (pb < 0.22)).mean()) >= 0.04
-            is_rare = float(((pr > 0.78) & (pg > 0.72) & (pb < 0.35)).mean()) >= 0.05
-            is_currency = float(
-                ((pr > 0.68) & (pg > 0.56) & (pg < 0.80) & (pb > 0.34) & (pb < 0.62) & ((pr - pb) > 0.14)).mean()
+            n_patch = max(1, pr.size)
+            is_unique = (float(np.count_nonzero((pr >= 184) & (pg >= 77) & (pg <= 158) & (pb <= 56))) / n_patch) >= 0.04
+            is_rare = (float(np.count_nonzero((pr >= 199) & (pg >= 184) & (pb <= 89))) / n_patch) >= 0.05
+            is_currency = (
+                float(np.count_nonzero((pr >= 174) & (pg >= 143) & (pg <= 203) & (pb >= 87) & (pb <= 158) & _u8_sub_ge(pr, pb, 36)))
+                / n_patch
             ) >= 0.06
             if not (is_unique or is_rare or is_currency):
                 continue
@@ -343,36 +502,39 @@ def detect_world_interactables(
             targets.append(UiWorldTarget("loot_high", cx, cy, min(1.0, sc + bonus), tag))
 
     # 2. Detect compact vertical golden quest `!` icon above NPCs in central playfield.
+    # Exact uint8 equivalence: r/255 > 0.88 <-> r >= 225, g/255 > 0.76 <-> g >= 194, b/255 < 0.24 <-> b <= 61.
+    # Note r >= 225 and b <= 61 automatically implies (r - b)/255 >= 164/255 > 0.64!
     wy0, wy1 = int(h * 0.14), int(h * 0.72)
     wx0, wx1 = int(w * 0.16), int(w * 0.80)
-    play = arr[wy0:wy1, wx0:wx1].astype(np.float32) / 255.0
-    pr, pg, pb = play[:, :, 0], play[:, :, 1], play[:, :, 2]
-    gold_q = (pr > 0.88) & (pg > 0.76) & (pb < 0.24) & ((pr - pb) > 0.64)
-    # Mask out detected loot nameplates so yellow Rare loot labels never collide with NPC `!` icons.
-    for lt in targets:
-        if lt.kind == "loot_high":
-            lx0 = max(0, int((lt.cx - 0.08) * w) - wx0)
-            lx1 = min(wx1 - wx0, int((lt.cx + 0.08) * w) - wx0)
-            ly0 = max(0, int((lt.cy - 0.05) * h) - wy0)
-            ly1 = min(wy1 - wy0, int((lt.cy + 0.05) * h) - wy0)
-            if lx1 > lx0 and ly1 > ly0:
-                gold_q[ly0:ly1, lx0:lx1] = False
-    gq_cnt = int(gold_q.sum())
+    play = arr[wy0:wy1, wx0:wx1]
     min_gq = max(4, int((wy1 - wy0) * (wx1 - wx0) * 0.00012))
-    if min_gq <= gq_cnt <= int((wy1 - wy0) * (wx1 - wx0) * 0.008):
-        ys, xs = np.nonzero(gold_q)
-        span_w = int(xs.max() - xs.min()) + 1
-        span_h = int(ys.max() - ys.min()) + 1
-        # Compact vertical/square cluster check (rejects scattered fire sparks and wide horizontal plates).
-        if (
-            float(xs.std()) < w * 0.035
-            and float(ys.std()) < h * 0.045
-            and span_w <= max(14, int(w * 0.05))
-            and span_h >= int(span_w * 0.85)
-        ):
-            ncx = (wx0 + float(xs.mean())) / w
-            ncy = (wy0 + float(ys.mean()) + h * 0.05) / h  # click NPC body slightly below `!`
-            targets.append(UiWorldTarget("npc", ncx, min(0.76, ncy), 0.72, "Quest NPC (!)"))
+    r_hi = play[:, :, 0] >= 225
+    if int(np.count_nonzero(r_hi)) >= min_gq:
+        gold_q = r_hi & (play[:, :, 1] >= 194) & (play[:, :, 2] <= 61)
+        # Mask out detected loot nameplates so yellow Rare loot labels never collide with NPC `!` icons.
+        for lt in targets:
+            if lt.kind == "loot_high":
+                lx0 = max(0, int((lt.cx - 0.08) * w) - wx0)
+                lx1 = min(wx1 - wx0, int((lt.cx + 0.08) * w) - wx0)
+                ly0 = max(0, int((lt.cy - 0.05) * h) - wy0)
+                ly1 = min(wy1 - wy0, int((lt.cy + 0.05) * h) - wy0)
+                if lx1 > lx0 and ly1 > ly0:
+                    gold_q[ly0:ly1, lx0:lx1] = False
+        gq_cnt = int(np.count_nonzero(gold_q))
+        if min_gq <= gq_cnt <= int((wy1 - wy0) * (wx1 - wx0) * 0.008):
+            ys, xs = np.nonzero(gold_q)
+            span_w = int(xs.max() - xs.min()) + 1
+            span_h = int(ys.max() - ys.min()) + 1
+            # Compact vertical/square cluster check (rejects scattered fire sparks and wide horizontal plates).
+            if (
+                float(xs.std()) < w * 0.035
+                and float(ys.std()) < h * 0.045
+                and span_w <= max(14, int(w * 0.05))
+                and span_h >= int(span_w * 0.85)
+            ):
+                ncx = (wx0 + float(xs.mean())) / w
+                ncy = (wy0 + float(ys.mean()) + h * 0.05) / h  # click NPC body slightly below `!`
+                targets.append(UiWorldTarget("npc", ncx, min(0.76, ncy), 0.72, "Quest NPC (!)"))
 
     targets.sort(key=lambda t: t.confidence, reverse=True)
     return targets
@@ -416,6 +578,7 @@ def scan_poe2_ui_frame(
     explore_bias: tuple[float, float] = (0.7, -0.7),
     avoid_dir: tuple[float, float] | None = None,
     enable_ocr: bool = False,
+    skip_minimap: bool = False,
 ) -> UiFrameScan:
     """Run all lightweight pixel-only PoE2 UI & minimap analyzers on one frame."""
     raw_rgb = _ensure_rgb(frame_pil_or_rgb)
@@ -425,14 +588,15 @@ def scan_poe2_ui_frame(
 
     dead, res_pos = detect_death_screen(rgb)
     menu_open, dialog_open = (False, False) if dead else detect_menu_or_dialog(rgb)
-    minimap = MinimapAnalysis() if (dead or menu_open or dialog_open) else analyze_minimap(
+    blocked_ui = dead or menu_open or dialog_open
+    minimap = MinimapAnalysis() if (blocked_ui or skip_minimap) else analyze_minimap(
         rgb, explore_bias=explore_bias, avoid_dir=avoid_dir,
     )
-    targets = [] if (dead or menu_open or dialog_open) else detect_world_interactables(rgb, det_boxes)
+    targets = [] if blocked_ui else detect_world_interactables(rgb, det_boxes)
     if dead:
         targets = [UiWorldTarget("resurrect", res_pos[0], res_pos[1], 1.0, "Resurrect at Checkpoint")]
     # Never invoke synchronous OCR while a death overlay, menu panel, or NPC dialog needs immediate pause/release.
-    zone_ocr = read_zone_header_ocr(raw_rgb) if (enable_ocr and not (dead or menu_open or dialog_open)) else None
+    zone_ocr = read_zone_header_ocr(raw_rgb) if (enable_ocr and not blocked_ui) else None
     return UiFrameScan(
         death_screen=dead,
         resurrect_pos=res_pos,

@@ -27,6 +27,11 @@ import weakref
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from live_poe2_motion import CursorGlide, Point, Rect, glide_mode
+
+# The capture loop and cursor worker must honor the same original capture deadline.
+MAX_INPUT_AGE_S = 0.15
+
 # Standard IBM PC Set-1 hardware scan codes (used with KEYEVENTF_SCANCODE in Win32 SendInput).
 SCAN_CODES: dict[str, int] = {
     "esc": 0x01,
@@ -277,6 +282,25 @@ class Win32SendInputBackend:
         return f8_edge, kill_active
 
 
+def _aligned_for_attack(ctrl: dict[str, Any], rect: tuple[int, int, int, int],
+                        cursor: tuple[int, int], target: tuple[int, int]) -> bool:
+    """Allow small tracking lag along a swing, while retaining precise interaction clicks."""
+    rx, ry, rw, rh = rect
+    error = math.dist(cursor, target)
+    if ctrl["cursor_mode"] == "nav_plate":
+        return error <= 0.005 * rh
+    if error <= 0.027 * rh:
+        return True
+    if error > 0.065 * rh:
+        return False
+    hx = rx + _unit(ctrl.get("hero_x"), 0.50) * (rw - 1)
+    hy = ry + _unit(ctrl.get("hero_y"), 0.46) * (rh - 1)
+    ax, ay = target[0] - hx, target[1] - hy
+    bx, by = cursor[0] - hx, cursor[1] - hy
+    a, b = math.hypot(ax, ay), math.hypot(bx, by)
+    return min(a, b) >= 0.035 * rh and ax * bx + ay * by >= 0.85 * a * b
+
+
 @dataclass
 class ControllerConfig:
     """Configuration & fail-safe thresholds for `DesktopController`."""
@@ -294,6 +318,15 @@ class ControllerConfig:
     cursor_deadzone_px: float = 4.0
 
 
+@dataclass(frozen=True)
+class TapStatus:
+    """Confirmed key-downs and cooldown state for the live campaign."""
+
+    flask_ready: bool
+    last_flask: tuple[float, float] | None
+    last_dodge: float
+
+
 class DesktopController:
     """Fail-safe 60+ Hz controller translating `FLR1` `control` payloads to user-space inputs."""
 
@@ -302,7 +335,7 @@ class DesktopController:
         config: ControllerConfig | None = None,
         *,
         backend: InputBackend | None = None,
-        clock: Any = time.monotonic,
+        clock: Any = time.perf_counter,
     ) -> None:
         self.cfg = config if config is not None else ControllerConfig()
         if self.cfg.move_style not in ("wasd", "click"):
@@ -326,7 +359,12 @@ class DesktopController:
         self._held_mouse: set[str] = set()
         self._tap_until: dict[str, float] = {}
         self._last_trigger: dict[str, float] = {}
+        self._last_flask: tuple[float, float] | None = None
         self._last_sent_cursor: tuple[int, int] | None = None
+        self._glide: CursorGlide | None = None
+        self._input_until: float | None = None
+        self._stop_glide = threading.Event()
+        self._glide_thread: threading.Thread | None = None
         self._takeover_until: float = 0.0
         self._status = "DRY-RUN" if not self.cfg.enable_control else "DISARMED [F8]"
         ref = weakref.ref(self)
@@ -357,6 +395,28 @@ class DesktopController:
         with self._lock:
             return self._status
 
+    @property
+    def navigation_active(self) -> bool:
+        """Allow preview simulations, and count live travel only when the dispatch gate is open."""
+        with self._lock:
+            return not self.enabled or (self.armed and self._status in ("ARMED [F8]", "MACRO PAUSED"))
+
+    @property
+    def inference_active(self) -> bool:
+        """Keep the model warm through a missing result, without treating that as movement."""
+        with self._lock:
+            return self.navigation_active or (self.armed and self._status in ("ARMED · WAIT", "ARMED · NO CTRL"))
+
+    @property
+    def tap_status(self) -> TapStatus | None:
+        """Expose the actual tap cooldown to the campaign. Preview runs simulate their own taps."""
+        with self._lock:
+            if not self.enabled:
+                return None
+            last = self._last_trigger.get("life_flask")
+            ready = self.armed and (last is None or self._clock() - last >= self.cfg.flask_cooldown_s)
+            return TapStatus(ready, self._last_flask, self._last_trigger.get("dodge_roll", -math.inf))
+
     def set_armed(self, on: bool) -> None:
         with self._lock:
             if not self.cfg.enable_control or self._closed:
@@ -369,6 +429,7 @@ class DesktopController:
                 released = self.release_all()
             self._armed = want
             self._last_sent_cursor = None
+            self._glide = None
             self._takeover_until = 0.0
             if want:
                 self._status = "ARMED [F8]"
@@ -409,6 +470,9 @@ class DesktopController:
                     self._status = "RELEASE RETRY"
 
     def _set_bind(self, bind_val: str, down: bool) -> bool:
+        # A backend call for another bind can stall in the middle of a dispatch.
+        if down and (self._input_until is None or self._expired()):
+            return False
         b = bind_val.strip()
         if not b:
             return True
@@ -462,24 +526,137 @@ class DesktopController:
                         self._held_keys.discard(k)
                 except Exception:
                     all_ok = False
+            # Retain physical cooldowns, but discard the pre-pause life reading.
+            self._last_flask = None
             self._tap_until.clear()
             self._last_sent_cursor = None
+            self._glide = None
+            if all_ok:
+                self._input_until = None
         return all_ok
 
     def close(self) -> None:
         with self._lock:
+            self._stop_glide.set()
             self._closed = True
             self._armed = False
             released = self.release_all()
             self._status = "CLOSED" if released else "RELEASE RETRY"
+        if self._glide_thread is not None:
+            self._glide_thread.join(timeout=0.5)
         if released:
             try:
                 atexit.unregister(self._atexit_cb)
             except Exception:
                 pass
 
+    def _focused_cursor(self, now: float) -> tuple[Rect, Point] | None:
+        """Shared focus and takeover gate for every model tick and intermediate mouse sample."""
+        rect = self._backend.get_focused_window_rect(self.cfg.window_title, self._target_hwnd)
+        if rect is None:
+            ok = self.release_all()
+            self._status = "UNFOCUSED" if ok else "RELEASE RETRY"
+            return None
+
+        # Human mouse-takeover guard: pause immediately if the human physically grabs the mouse.
+        cur_pos = self._backend.get_cursor_pos()
+        if self._last_sent_cursor is not None and cur_pos is not None:
+            moved = math.hypot(cur_pos[0] - self._last_sent_cursor[0], cur_pos[1] - self._last_sent_cursor[1])
+            if moved > self.cfg.takeover_px:
+                ok = self.release_all()
+                self._takeover_until = now + self.cfg.takeover_pause_s
+                self._status = "USER OVERRIDE" if ok else "RELEASE RETRY"
+                return None
+        if now < self._takeover_until:
+            ok = self.release_all()
+            self._status = "USER OVERRIDE" if ok else "RELEASE RETRY"
+            return None
+        if cur_pos is None:
+            self._status = "CURSOR UNKNOWN" if self.release_all() else "RELEASE RETRY"
+            return None
+        rx, ry, rw, rh = rect
+        if not (rx <= cur_pos[0] < rx + rw and ry <= cur_pos[1] < ry + rh):
+            self._status = "CURSOR OUTSIDE" if self.release_all() else "RELEASE RETRY"
+            return None
+        return rect, cur_pos
+
+    def _move(self, point: Point, cur_pos: Point, *, exact: bool = False) -> bool:
+        if math.dist(point, cur_pos) >= (1.0 if exact else self.cfg.cursor_deadzone_px):
+            if self._backend.move_mouse_abs(*point) is False:
+                self._status = "MOUSE WAIT" if self.release_all() else "RELEASE RETRY"
+                return False
+            self._last_sent_cursor = point
+        elif self._last_sent_cursor is None:
+            self._last_sent_cursor = cur_pos
+        return True
+
+    def _expired(self) -> bool:
+        """Release even a stationary click or key hold while capture or inference stalls."""
+        if self._input_until is not None and self._clock() >= self._input_until:
+            self._status = "ARMED · WAIT" if self.release_all() else "RELEASE RETRY"
+            return True
+        return False
+
+    def _step_glide(self) -> None:
+        """Watch every active dispatch, including clicks that need no intermediate cursor samples."""
+        with self._lock:
+            if self._input_until is None:
+                return
+            self.poll_global_hotkeys()
+            if not self.armed or self._input_until is None or self._expired():
+                return
+            now = float(self._clock())
+            focused = self._focused_cursor(now)
+            if focused is None or self._expired():
+                return
+            rect, cur_pos = focused
+            glide = self._glide
+            if glide is None:
+                return
+            if rect != glide.rect:
+                self._status = "ARMED · WAIT" if self.release_all() else "RELEASE RETRY"
+                return
+            self._move(glide.step(now), cur_pos)
+
+    def _run_glide(self) -> None:
+        while True:
+            deadline = self._input_until
+            interval = 1.0 / 120.0
+            if deadline is not None:
+                interval = max(0.0005, min(interval, deadline - self._clock()))
+            if self._stop_glide.wait(interval):
+                return
+            try:
+                self._step_glide()
+            except Exception:
+                self.set_armed(False)
+                return
+
+    def _aim(self, ctrl: dict[str, Any], now: float, rect: Rect, cur_pos: Point, target: Point) -> bool:
+        if ctrl.get("cursor_mode") == "skill_windup":
+            self._glide = None
+            return True
+        mode = glide_mode(ctrl) if self.cfg.move_style == "wasd" else None
+        if mode is None:
+            self._glide = None
+            return self._move(target, cur_pos, exact=True)
+        if self._glide is None or self._glide.rect != rect or now - self._glide.updated > MAX_INPUT_AGE_S:
+            self._glide = CursorGlide(cur_pos, rect, now)
+        self._glide.aim(target, mode, now)
+        return self._move(self._glide.step(now), cur_pos)
+
+    def display_telemetry(self, tel: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Let the HUD show the actual eased cursor without modifying the model's target."""
+        with self._lock:
+            if not self._glide or self._last_sent_cursor is None or not tel or not isinstance(tel.get("control"), dict):
+                return tel
+            rx, ry, rw, rh = self._glide.rect
+            x, y = self._last_sent_cursor
+            ctrl = dict(tel["control"], aim_x=(x - rx) / max(1, rw - 1), aim_y=(y - ry) / max(1, rh - 1))
+            return dict(tel, control=ctrl)
+
     def apply(self, tel: dict[str, Any] | None) -> str:
-        """Apply one 60 Hz telemetry/control tick safely; returns the live controller status label."""
+        """Apply a tick. Live telemetry carries the oldest capture timestamp on the controller clock."""
         with self._lock:
             now = float(self._clock())
             self.poll_global_hotkeys()
@@ -494,25 +671,10 @@ class DesktopController:
                     self._status = "RELEASE RETRY"
                 return self._status
 
-            rect = self._backend.get_focused_window_rect(self.cfg.window_title, self._target_hwnd)
-            if rect is None:
-                ok = self.release_all()
-                self._status = "UNFOCUSED" if ok else "RELEASE RETRY"
+            focused = self._focused_cursor(now)
+            if focused is None:
                 return self._status
-
-            # Human mouse-takeover guard: pause immediately if the human physically grabs the mouse.
-            cur_pos = self._backend.get_cursor_pos()
-            if self._last_sent_cursor is not None and cur_pos is not None:
-                moved = math.hypot(cur_pos[0] - self._last_sent_cursor[0], cur_pos[1] - self._last_sent_cursor[1])
-                if moved > self.cfg.takeover_px:
-                    ok = self.release_all()
-                    self._takeover_until = now + self.cfg.takeover_pause_s
-                    self._status = "USER OVERRIDE" if ok else "RELEASE RETRY"
-                    return self._status
-            if now < self._takeover_until:
-                ok = self.release_all()
-                self._status = "USER OVERRIDE" if ok else "RELEASE RETRY"
-                return self._status
+            rect, cur_pos = focused
 
             if not isinstance(tel, dict) or not _strict_bool(tel.get("recommendation_valid", True), False):
                 ok = self.release_all()
@@ -529,45 +691,45 @@ class DesktopController:
                 self._status = "MACRO PAUSED" if ok else "RELEASE RETRY"
                 return self._status
 
+            stamp = tel.get("captured_at", now)
+            observed = ctrl.get("observed_at", stamp)
+            dispatch = float(self._clock())
+            for source in (stamp, observed):
+                if not isinstance(source, (float, int)) or not 0 <= dispatch - source < MAX_INPUT_AGE_S:
+                    self._status = "ARMED · WAIT" if self.release_all() else "RELEASE RETRY"
+                    return self._status
+            self._input_until = min(stamp, observed) + MAX_INPUT_AGE_S
+            if self._uses_global_hotkeys and self._glide_thread is None:
+                self._glide_thread = threading.Thread(target=self._run_glide, name="folo-cursor", daemon=True)
+                self._glide_thread.start()
             buttons = ctrl.get("buttons") if isinstance(ctrl.get("buttons"), dict) else {}
             rx, ry, rw, rh = rect
             aim_x = _unit(ctrl.get("aim_x"), 0.5)
             aim_y = _unit(ctrl.get("aim_y"), 0.46)
             tx = int(round(rx + aim_x * max(0, rw - 1)))
             ty = int(round(ry + aim_y * max(0, rh - 1)))
-            if self._last_sent_cursor is None or math.hypot(tx - self._last_sent_cursor[0], ty - self._last_sent_cursor[1]) >= self.cfg.cursor_deadzone_px:
-                if self._backend.move_mouse_abs(tx, ty) is not False:
-                    self._last_sent_cursor = (tx, ty)
+            if self._expired() or not self._aim(ctrl, now, rect, cur_pos, (tx, ty)) or self._expired():
+                return self._status
 
             kb = self.cfg.keybinds
             release_ok = True
-            # Edge-triggered cooldown taps (`life_flask`, `dodge_roll`, `skill_burst`).
-            for slot, cd_s in (
-                ("life_flask", self.cfg.flask_cooldown_s),
-                ("dodge_roll", self.cfg.dodge_cooldown_s),
-                ("skill_burst", self.cfg.burst_cooldown_s),
-            ):
-                bind_val = kb.get(slot, "")
-                want = _strict_bool(buttons.get(slot), False)
-                last_t = self._last_trigger.get(slot)
-                if want and (last_t is None or (now - last_t) >= cd_s):
-                    self._last_trigger[slot] = now
-                    self._tap_until[slot] = now + self.cfg.tap_duration_s
-                tap_end = self._tap_until.get(slot)
-                active_tap = tap_end is not None and now < tap_end
-                if not active_tap and not self._set_bind(bind_val, False):
-                    release_ok = False
-                elif active_tap:
-                    self._set_bind(bind_val, True)
-
+            direction_ok = True
             # Continuous held binds (`WASD` movement or click-to-move, plus primary/secondary attack).
             if self.cfg.move_style == "wasd":
                 for slot in ("move_w", "move_a", "move_s", "move_d"):
                     want_s = _strict_bool(buttons.get(slot), False)
-                    if not self._set_bind(kb.get(slot, ""), want_s) and not want_s:
-                        release_ok = False
+                    key = kb.get(slot, "")
+                    if not self._set_bind(key, want_s) or (want_s and not key.strip()):
+                        if want_s:
+                            direction_ok = False
+                        else:
+                            release_ok = False
                 w_pri = _strict_bool(buttons.get("primary_attack"), False)
                 w_sec = _strict_bool(buttons.get("secondary_skill"), False)
+                if (w_pri or w_sec) and ctrl.get("cursor_mode") in ("melee_target", "nav_plate"):
+                    aligned = _aligned_for_attack(ctrl, rect, self._last_sent_cursor or cur_pos, (tx, ty))
+                    w_pri = w_pri and aligned
+                    w_sec = w_sec and aligned and ctrl["cursor_mode"] == "melee_target" and not w_pri
                 if not self._set_bind(kb.get("primary_attack", "LMB"), w_pri) and not w_pri:
                     release_ok = False
                 if not self._set_bind(kb.get("secondary_skill", "RMB"), w_sec) and not w_sec:
@@ -580,11 +742,45 @@ class DesktopController:
                 moving = any(_strict_bool(buttons.get(s), False) for s in ("move_w", "move_a", "move_s", "move_d"))
                 w_pri = moving or _strict_bool(buttons.get("primary_attack"), False)
                 w_sec = _strict_bool(buttons.get("secondary_skill"), False)
-                if not self._set_bind(kb.get("primary_attack", "LMB"), w_pri) and not w_pri:
+                primary = kb.get("primary_attack", "LMB")
+                pressed = self._set_bind(primary, w_pri)
+                if moving:
+                    direction_ok = pressed and bool(primary.strip())
+                elif not w_pri and not pressed:
                     release_ok = False
                 if not self._set_bind(kb.get("secondary_skill", "RMB"), w_sec) and not w_sec:
                     release_ok = False
 
+            # The game samples the roll direction on key-down. Change WASD
+            # and release a previous attack before issuing a new roll.
+            # Edge-triggered cooldown taps (`life_flask`, `dodge_roll`, `skill_burst`).
+            for slot, cd_s in (
+                ("life_flask", self.cfg.flask_cooldown_s),
+                ("dodge_roll", self.cfg.dodge_cooldown_s),
+                ("skill_burst", self.cfg.burst_cooldown_s),
+            ):
+                bind_val = kb.get(slot, "")
+                want = _strict_bool(buttons.get(slot), False)
+                last_t = self._last_trigger.get(slot)
+                if slot == "dodge_roll" and not (release_ok and direction_ok):
+                    want = False
+                if now < self._tap_until.get(slot, -math.inf):
+                    continue
+                # A failed release is still a held key. It cannot start a second tap.
+                if not self._set_bind(bind_val, False):
+                    release_ok = False
+                    continue
+                if not want or not bind_val.strip() or (last_t is not None and now - last_t < cd_s):
+                    continue
+                if self._set_bind(bind_val, True):
+                    pressed = float(self._clock())
+                    self._last_trigger[slot] = pressed
+                    self._tap_until[slot] = pressed + self.cfg.tap_duration_s
+                    if slot == "life_flask":
+                        self._last_flask = (pressed, _unit(tel.get("hp_pct"), 1.0))
+
+            if self._input_until is None or self._expired():
+                return self._status
             self._status = "ARMED [F8]" if release_ok else "RELEASE RETRY"
             return self._status
 
