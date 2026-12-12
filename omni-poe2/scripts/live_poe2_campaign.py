@@ -195,10 +195,11 @@ class CampaignMacroBrain:
         self._travel_sample = None
         self._was_moving = False
 
-    def set_navigation_active(self, active: bool, *, disarmed: bool = False) -> None:
-        """Do not count time with controls disarmed, unfocused or overridden as time hitting a wall."""
+    def set_navigation_active(self, active: bool, *, disarmed: bool = False, interrupted: bool = False) -> None:
+        """Discard partial readings on every capture interruption, even during passive observation."""
         with self._lock:
-            if self._navigation_active != active or (disarmed and self._nav.blocked):
+            if interrupted or self._navigation_active != active or (disarmed and self._nav.blocked):
+                self._quest_observer.interrupt()
                 self._navigation_active = active
                 self._timing = ScanTiming()
                 self._thunder.cancel()
@@ -207,9 +208,9 @@ class CampaignMacroBrain:
                 self._flask.reset(float(self._clock()))
                 self._plates.reset()
                 self._invalidate_scans_locked()
+                self._last_scan_t = -1e9
                 if not self._nav.blocked or disarmed:
                     self._reset_navigation()
-                    self._last_scan_t = -1e9
 
     def _next_save_snapshot_locked(self, step_id: str) -> tuple[int, str, list[str]]:
         self._save_seq += 1

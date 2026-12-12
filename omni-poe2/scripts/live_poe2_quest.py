@@ -536,6 +536,16 @@ class QuestObserver:
         self._gate_time: float | None = None
         self._last_sample: float | None = None
 
+    def interrupt(self) -> None:
+        """Drop unconfirmed observations across a capture gap, keeping latched area and quest state."""
+        self._loading_hits = self._town_hits = self._combat_hits = 0
+        self._clear_gameplay_evidence()
+
+    def _clear_gameplay_evidence(self) -> None:
+        self._boss_hits = self._boss_miss = self._ent_hits = self._bcn_hits = 0
+        self._last_ent = self._last_npc = self._q_pend = None
+        self._last_plate, self._plate_time, self._plate_hits = None, None, 0
+
     def update(
         self, frame_or_scan: Image.Image | np.ndarray | QuestScan, *, timestamp_s: float | None = None
     ) -> QuestState:
@@ -545,11 +555,9 @@ class QuestObserver:
         fresh = timestamp_s is None or self._last_sample is None or 0 < timestamp_s - self._last_sample <= 0.7
         self._last_sample = timestamp_s
         if not fresh or not scan.valid:
-            self._loading_hits = self._town_hits = self._combat_hits = 0
-        if not fresh or not scan.valid or scan.stop_cue is not None:
-            self._boss_hits = self._boss_miss = self._ent_hits = self._bcn_hits = 0
-            self._last_ent = self._last_npc = self._q_pend = None
-            self._last_plate, self._plate_time, self._plate_hits = None, None, 0
+            self.interrupt()
+        elif scan.stop_cue is not None:
+            self._clear_gameplay_evidence()
         if not scan.valid:
             stop = "town" if self._town else ("confirm_area" if self._await_area else None)
             return QuestState(self._idx, scan, stop, self._stage)

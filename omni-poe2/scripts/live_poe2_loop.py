@@ -190,7 +190,7 @@ class FastControlLoop:
         """Release held controls and invalidate navigation evidence on any interruption."""
         self._controller.release_all()
         if self._macro is not None:
-            self._macro.set_navigation_active(False)
+            self._macro.set_navigation_active(False, interrupted=True)
 
     def _capture_wait_locked(self, note: str) -> None:
         """Show a capture interruption instead of a frozen recommendation and frame rate."""

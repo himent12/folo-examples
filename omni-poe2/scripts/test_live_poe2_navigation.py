@@ -11,8 +11,10 @@ import live_poe2_capture as capture
 import numpy as np
 from live_poe2_campaign import CampaignMacroBrain
 from live_poe2_control import ControllerConfig, DesktopController
+from live_poe2_loop import FastControlLoop
 from live_poe2_motion import CursorGlide
 from live_poe2_navigation import PreparedScan, RouteNavigator, measure_travel
+from live_poe2_quest import QuestScan
 from live_poe2_vision_ui import MinimapAnalysis, UiFrameScan
 from PIL import Image
 from test_live_poe2_campaign import _FakeClock, _make_tel
@@ -44,6 +46,55 @@ class TestRiverbank(unittest.TestCase):
         self.assertEqual(brain.current_step.id, "a1_riverbank")
         self.assertIsNotNone(read_zone())
         self.assertEqual(brain.current_step.id, "a1_clearfell")
+
+    def test_capture_interrupts_zone_confirmation_while_disarmed(self):
+        clock = _FakeClock()
+        brain = CampaignMacroBrain(step_id="a1_riverbank", enable_ocr=True, clock=clock)
+        loop = object.__new__(FastControlLoop)
+        loop._macro = brain
+        loop._controller = mock.Mock()
+        brain.set_navigation_active(False, disarmed=True)
+
+        def commit(quest=None, zone=None):
+            brain.set_navigation_active(False, disarmed=True)
+            scan = PreparedScan(
+                brain._scan_gen,
+                UiFrameScan(zone_ocr=zone),
+                clock.advance(0.1),
+                gray=np.zeros((8, 8)) if not quest or not quest.stop_cue else None,
+                quest=quest,
+            )
+            return brain.commit_scan_and_decide(scan, _make_tel())[1]
+
+        self.assertIsNone(commit(zone="Clearfell"))
+        generation = brain._scan_gen
+        loop._suspend_input()
+        self.assertGreater(brain._scan_gen, generation)
+        # A late worker from the old capture cannot supply the second vote.
+        brain._ocr_pending = (generation, "Clearfell")
+        self.assertIsNone(commit(zone="Clearfell"))
+        self.assertEqual(brain.current_step.id, "a1_riverbank")
+        self.assertIsNotNone(commit(zone="Clearfell"))
+
+        loading = QuestScan(valid=True, stop_cue="loading")
+        town = QuestScan(valid=True, zone="town")
+        commit(loading)
+        loop._suspend_input()
+        commit(loading)
+        self.assertFalse(brain._quest_observer._await_area)
+        commit(loading)
+        self.assertTrue(brain._quest_observer._await_area)
+        commit(town)
+        commit(town)
+        loop._suspend_input()
+        commit(town)
+        self.assertEqual(brain._quest.stop_cue, "confirm_area")
+        commit(town)
+        commit(town)
+        self.assertEqual(brain._quest.stop_cue, "town")
+        loop._suspend_input()
+        commit(QuestScan(valid=True))
+        self.assertEqual(brain._quest.stop_cue, "town")
 
     def test_one_scan_is_one_vote_even_at_high_fps(self) -> None:
         nav = RouteNavigator((0.0, -1.0), False)
