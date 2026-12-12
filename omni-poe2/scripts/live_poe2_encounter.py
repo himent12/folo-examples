@@ -681,10 +681,24 @@ def observe(
         if now < hero_glow_until and abs(xy[0] - 0.50) < 0.018 and abs(xy[1] - 0.45) < 0.070:
             continue
         proposals.append((xy, score, distance))
-        if not boss_active and score >= 0.32 and 0.105 <= distance <= 0.42:
+        if (
+            not boss_active
+            and score >= 0.32
+            and 0.105 <= distance <= 0.52
+            and (distance <= 0.42 or history.stationary(xy, aspect))
+        ):
             probes.append((score, distance, xy))
     history = history.inspect_approach(probes, aspect, motion)
     body = locate_miller(boxes, previous.miller_xy if previous else None) if boss_active else None
+    # A dying minion can briefly be the only large box in the arena. Size
+    # alone cannot overrule the latest kill. A live bar or outline can.
+    if (
+        body
+        and fallen
+        and _distance(body, fallen, aspect) < 0.094
+        and not any(_distance(body, cue.xy, aspect) < 0.075 for cue in visible)
+    ):
+        body = None
     nearby = []
     for xy, score, distance in proposals:
         # A kill leaves a bright, enemy-shaped corpse. A visible bar or outline
@@ -753,7 +767,10 @@ def observe(
         return any(_distance(xy, p, aspect) < 0.04 for p in rejected_boxes)
 
     def near_kill(xy: Vec) -> bool:
-        return not boss_active and (recovering or history.grave_age(xy, aspect, 0.18) < 6.0)
+        # Even during recovery a distant, unrelated enemy can be idle.
+        return xy != body and (
+            (recovering and _distance(xy, hero, aspect) <= 0.19) or history.grave_age(xy, aspect, 0.18) < 6.0
+        )
 
     candidates = [t for t in candidates if _distance(t.xy, hero, aspect) <= 0.52]
     if history.kills:
@@ -765,7 +782,7 @@ def observe(
 
     if rejected_boxes:
         for i, candidate in enumerate(candidates):
-            if candidate.source == "FOLO" and rejected_here(candidate.xy):
+            if candidate.source == "FOLO" and candidate.xy != body and rejected_here(candidate.xy):
                 candidates[i] = Target(candidate.xy, "FOLO proposal", min(candidate.score, 0.72))
 
     def priority(target: Target) -> float:
@@ -800,10 +817,8 @@ def observe(
             and target.source == "FOLO"
             and _distance(tracked, target.xy, aspect) > 0.11
         )
-        rejected = (
-            not boss_active
-            and previous.target.source == "FOLO"
-            and (history.stationary(tracked, aspect) or rejected_here(tracked))
+        rejected = previous.target.source == "FOLO" and (
+            rejected_here(tracked) or (not boss_active and history.stationary(tracked, aspect))
         )
         if not rejected and (not confirmed or brief_flash):
             target = Target(tracked, previous.target.source, previous.target.score)

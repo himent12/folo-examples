@@ -273,6 +273,66 @@ class RigidityTests(unittest.TestCase):
                     self.assertEqual(e.pack, (bar,))
                     self.assertFalse(pack_in_cone(bar, e.pack, (0.5, 0.45), self.aspect))
 
+    def test_far_kill_cannot_freeze_unrelated_enemy_or_prevent_reacquisition(self):
+        from live_poe2_encounter import observe
+
+        frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 2, 0), 2, 1)
+        rgb = np.repeat(frame[:, :, None], 3, axis=2)
+        xy = (0.76, 0.45)
+        box = {"class_id": 1, "cx": xy[0], "cy": xy[1], "score": 0.96}
+        e = observe(rgb, [], 0, None)
+        e = observe(rgb, [], 0.26, e)
+        e = replace(e, last_kill=0.26, history=replace(e.history, kills=(((0.40, 0.45), 0.26),)))
+        for now in (0.52, 0.66):
+            e = observe(rgb, [box], now, e)
+            self.assertEqual(e.target.source, "FOLO")
+            self.assertFalse(e.history.stationary(xy, self.aspect))
+        # A mark acquired at the edge of pursuit can be overturned by motion
+        # at the same spot before the player steps closer.
+        still = ((xy, 0.52), (xy, 0.66))
+        e = replace(e, history=replace(e.history, still=still))
+        moved = rgb.copy()
+        moved[132:190, 462:511] = 220 - moved[132:190, 462:511]
+        awake = observe(moved, [box], 0.79, e)
+        self.assertFalse(awake.history.stationary(xy, self.aspect))
+        self.assertEqual(awake.target.source, "FOLO")
+
+    def test_boss_size_alone_cannot_revive_the_latest_kill(self):
+        from unittest.mock import patch
+
+        from live_poe2_encounter import observe
+
+        frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 2, 0), 2, 1)
+        rgb = np.repeat(frame[:, :, None], 3, axis=2)
+        box = {"class_id": 1, "cx": 0.59, "cy": 0.45, "score": 0.96, "h": 0.23, "w": 0.13}
+        prior = observe(rgb, [box], 0.0, None, boss_active=True)
+        self.assertIsNotNone(prior.target)
+        with patch("live_poe2_encounter._experience", return_value=0.45):
+            dead = observe(rgb, [box], 0.14, replace(prior, experience=0.42), boss_active=True)
+            self.assertIsNone(dead.target)
+            self.assertIsNone(dead.miller_xy)
+            self.assertFalse(dead.pack)
+            self.assertIsNone(melee_command(dead, dead.time, (0.5, 0.45), None))
+            # A real bar can immediately reclaim this spot.
+            bar = Target((0.59, 0.45), "health bar", 0.92)
+            with patch("live_poe2_encounter._red_targets", return_value=([bar], None)):
+                live = observe(rgb, [box], 0.28, dead, boss_active=True)
+                self.assertEqual(live.target, bar)
+                self.assertTrue(live.on_miller(bar))
+
+    def test_still_minion_is_rejected_during_boss_fight(self):
+        from live_poe2_encounter import observe
+
+        frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 2, 0), 2, 1)
+        rgb = np.repeat(frame[:, :, None], 3, axis=2)
+        box = {"class_id": 1, "cx": 0.79, "cy": 0.45, "score": 0.96, "h": 0.12, "w": 0.06}
+        prior = observe(rgb, [], 0, None, boss_active=True)
+        prior = observe(rgb, [], 0.26, prior, boss_active=True)
+        history = replace(prior.history, kills=(((0.79, 0.45), -3.0),))
+        e = observe(rgb, [box], 0.52, replace(prior, history=history), boss_active=True)
+        self.assertFalse(e.pack)
+        self.assertIsNone(melee_command(e, e.time, (0.5, 0.45), None))
+
     def test_miller_can_cross_an_earlier_kill(self):
         from live_poe2_encounter import observe
 
