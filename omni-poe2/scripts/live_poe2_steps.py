@@ -133,6 +133,19 @@ def match_step_by_zone_text(steps: list[CampaignStep], ocr_text: str | None) -> 
     return best[1] if best is not None else None
 
 
+def starter_destination(
+    current: CampaignStep, candidate: CampaignStep | None, town_confirmed: bool
+) -> CampaignStep | None:
+    """A partial town header must never advance the starter into the next combat area."""
+    if current.id == "a1_town":
+        return None
+    if current.id == "a1_riverbank" and (
+        not town_confirmed or candidate is None or candidate.id != current.town_id
+    ):
+        return None
+    return candidate
+
+
 def load_campaign_progress(state_path: Path | None) -> dict[str, Any]:
     """Load persisted campaign progress JSON safely (returns `{}` if missing or unreadable)."""
     if state_path is None or not state_path.is_file():

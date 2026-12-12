@@ -28,7 +28,7 @@ from live_poe2_navigation import PreparedScan, RouteNavigator, ScanTiming, make_
 from live_poe2_labels import PlateApproach
 from live_poe2_path import MapRoute, plan_route
 from live_poe2_trail import MapTrail
-from live_poe2_quest import QuestObserver, QuestScan, QuestState, scan_quest_frame, scan_stop_cue
+from live_poe2_quest import QuestObserver, QuestScan, QuestState, StarterStop, scan_quest_frame, scan_stop_cue
 from live_poe2_control import TapStatus
 from live_poe2_survival import FlaskPlan, Survival, has_active_threat, pack_roll_requested
 from live_poe2_steps import (
@@ -42,6 +42,7 @@ from live_poe2_steps import (
     load_campaign_steps,
     match_step_by_zone_text,
     save_campaign_progress,
+    starter_destination,
 )
 from live_poe2_encounter import Encounter, observe, melee_command, urgent_evasion, arena_reposition
 from live_poe2_thunder import Thunder
@@ -120,7 +121,7 @@ class CampaignMacroBrain:
         self._plates = PlateApproach()
         self._quest: QuestState | None = None
         self._starter_monk = starter_monk
-        self._town_seen = False
+        self._arrival = StarterStop()
         self._guide = guide
         self._encounter: Encounter | None = None
         self._thunder = Thunder()
@@ -194,8 +195,8 @@ class CampaignMacroBrain:
         """Keep the live age check and the following decision in one campaign transaction."""
         return self._lock
 
-    def _town_stop(self) -> bool:
-        return self._starter_monk and (self._town_seen or self._steps[self._idx].id == "a1_town")
+    def _town_stop(self) -> tuple[str, str] | None:
+        return self._arrival.pause(self._steps[self._idx].id) if self._starter_monk else None
 
     def _reset_navigation(self) -> None:
         step = self._steps[self._idx]
@@ -260,7 +261,7 @@ class CampaignMacroBrain:
                 self._idx += 1
             self._furthest_idx = self._idx
             nxt = self._steps[self._idx]
-            self._town_seen = False  # Only a manual change of step releases the starter stop.
+            self._arrival = StarterStop()
             self._clear_transient_state_locked()
             snap = self._next_save_snapshot_locked(nxt.id)
         if persist:
@@ -272,7 +273,8 @@ class CampaignMacroBrain:
         with self._lock:
             if self._idx > 0:
                 self._idx -= 1
-                self._town_seen = False
+                replay = self._starter_monk and self._steps[self._idx].id == "a1_riverbank"
+                self._arrival = StarterStop(returning=replay)
             self._furthest_idx = self._idx
             cur = self._steps[self._idx]
             self._clear_transient_state_locked()
@@ -460,12 +462,8 @@ class CampaignMacroBrain:
     def _apply_ocr_text_locked(self, ocr_text: str | None) -> tuple[int, str, list[str]] | None:
         cur_step = self._steps[self._idx]
         matched = match_step_by_zone_text(self._steps, ocr_text)
-        # A clipped town header must never advance to the next combat area.
-        if self._starter_monk and cur_step.id in ("a1_riverbank", "a1_town"):
-            if cur_step.id == "a1_town" or not (self._quest and self._quest.stop_cue == "town"):
-                matched = None
-            elif matched and matched.id != cur_step.town_id:
-                matched = None
+        if self._starter_monk:
+            matched = starter_destination(cur_step, matched, bool(self._quest and self._quest.stop_cue == "town"))
         if matched is not None and matched.id != cur_step.id:
             if matched.id == self._ocr_cand_id:
                 self._ocr_cand_hits += 1
@@ -510,8 +508,7 @@ class CampaignMacroBrain:
                 self._quest_observer.reset()
                 self._quest = None
             elif pending.quest is not None:
-                self._quest = self._quest_observer.update(pending.quest, timestamp_s=pending.time)
-                self._town_seen |= self._quest.stop_cue == "town"
+                self._quest = self._arrival.observe(self._quest_observer, pending.quest, pending.time)
                 if self._quest.stop_cue in ("loading", "confirm_area", "town"):
                     # Invalidate last area geometry and any click before processing the new HUD.
                     # The town stop is virtual. Keep reading an unobstructed, confirmed
@@ -668,9 +665,9 @@ class CampaignMacroBrain:
             )
             return _attach(ctrl, "BLOCKED", "No progress · reposition and reset with Space in HUD", force_valid=True)
 
-        if self._town_stop():
+        if reason := self._town_stop():
             ctrl = make_nav_control(dx=0.0, dy=0.0, cursor_mode="center_guard", pause_inputs=True, hero_xy=hero_xy)
-            return _attach(ctrl, "TOWN", "Town reached · inputs paused until manual advance")
+            return _attach(ctrl, *reason)
         if self._nav.blocked:
             return _blocked()
 

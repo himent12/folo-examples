@@ -547,13 +547,21 @@ class QuestObserver:
         self._last_plate, self._plate_time, self._plate_hits = None, None, 0
 
     def update(
-        self, frame_or_scan: Image.Image | np.ndarray | QuestScan, *, timestamp_s: float | None = None
+        self,
+        frame_or_scan: Image.Image | np.ndarray | QuestScan,
+        *,
+        timestamp_s: float | None = None,
+        expect_combat: bool = False,
     ) -> QuestState:
         """Process one frame (or precomputed `QuestScan`); emit `reliable` events only after confirmation."""
         self._idx += 1
         scan = frame_or_scan if isinstance(frame_or_scan, QuestScan) else scan_quest_frame(frame_or_scan)
         fresh = timestamp_s is None or self._last_sample is None or 0 < timestamp_s - self._last_sample <= 0.7
         self._last_sample = timestamp_s
+        if expect_combat:
+            # A manual replay request can precede the loading screen or follow it.
+            # Keep inputs paused in both cases until the combat HUD is confirmed.
+            self._await_area, self._town = True, False
         if not fresh or not scan.valid:
             self.interrupt()
         elif scan.stop_cue is not None:
@@ -584,6 +592,7 @@ class QuestObserver:
         self._town_hits = (
             self._town_hits + 1
             if scan.zone == "town"
+            and not expect_combat
             and not scan.stop_cue
             and not scan.boss_present
             and (self._await_area or not scan.quest_present)
@@ -754,3 +763,28 @@ class QuestObserver:
             tuple(ev),
             plate,
         )
+
+
+@dataclass
+class StarterStop:
+    """Hold the starter route at town until the operator changes campaign step."""
+
+    returning: bool = False
+    arrived: bool = False
+
+    def observe(self, observer: QuestObserver, scan: QuestScan, now: float) -> QuestState:
+        """Replaying from town requires fresh combat confirmation before inputs resume."""
+        state = observer.update(scan, timestamp_s=now, expect_combat=self.returning)
+        if state.stop_cue == "town":
+            self.arrived = True
+        if self.returning and any(event.kind == "combat_zone_entered" for event in state.events):
+            self.returning = False
+        return state
+
+    def pause(self, step_id: str) -> tuple[str, str] | None:
+        """Return the controller's stop reason independently of temporary HUD resets."""
+        if self.returning:
+            return "TRANSITION", "Waiting for the combat HUD · inputs paused"
+        if self.arrived or step_id == "a1_town":
+            return "TOWN", "Town reached · inputs paused until manual advance"
+        return None

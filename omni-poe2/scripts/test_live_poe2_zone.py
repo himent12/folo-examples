@@ -371,9 +371,29 @@ class AreaTransitionTests(unittest.TestCase):
         for clipped in ("Clearfell Encampment", "Clearfell", "Clearfell", "Clearfell"):
             self.assertIsNone(tick(town, clipped))
             self.assertEqual(brain.current_step.id, "a1_town")
-        # G explicitly selects Riverbank again and starts a new run.
+        # A replay request can arrive before the player actually leaves town.
         self.assertEqual(brain.prev_step(persist=False).id, "a1_riverbank")
-        self.assertNotEqual(brain.decide(_make_tel())["macro"]["state"], "TOWN")
+        self.assertTrue(brain.decide(_make_tel())["control"]["pause_inputs"])
+        for frame in [town] * 5 + [_make_loading_frame()] * 3:
+            self.assertIsNone(tick(frame, "Clearfell Encampment"))
+        self.assertEqual(brain.current_step.id, "a1_riverbank")
+        from live_poe2_quest import QuestScan
+
+        def combat():
+            pending = camp.PreparedScan(
+                brain._scan_gen,
+                camp.UiFrameScan(),
+                clock.advance(0.15),
+                gray=np.zeros((8, 8)),
+                quest=QuestScan(True, zone="combat"),
+            )
+            return brain.commit_scan_and_decide(pending, _make_tel())[0]["macro"]["state"]
+
+        self.assertEqual(combat(), "TRANSITION")
+        brain.set_navigation_active(False, interrupted=True)
+        brain.set_navigation_active(True)
+        self.assertEqual(combat(), "TRANSITION")
+        self.assertNotIn(combat(), ("TOWN", "TRANSITION"))
 
     def test_pending_transition_blocks_old_route_and_held_buttons(self):
         from live_poe2_campaign import CampaignMacroBrain
