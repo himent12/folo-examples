@@ -428,8 +428,19 @@ class AreaTransitionTests(unittest.TestCase):
             out = brain.commit_scan_and_decide(None, _make_tel())[0]
             self.assertTrue(out["control"]["pause_inputs"])
             self.assertFalse(any(out["control"]["buttons"].values()))
+        # With OCR off the step is already Riverbank. G still deliberately
+        # requests a replay, even if the town is visible for several scans.
         self.assertEqual(brain.prev_step(persist=False).id, "a1_riverbank")
         self.assertTrue(brain.decide(_make_tel())["control"]["pause_inputs"])
+        combat = _make_mk_frame(zone="combat", overlay=False)
+        combat[600:680, 1150:1225] = (24, 40, 172)
+        for frame in [town] * 4 + [_make_loading_frame()] * 3 + [combat]:
+            clock.advance(0.15)
+            out = brain.apply(frame, _make_tel())
+            self.assertTrue(out["control"]["pause_inputs"])
+            self.assertEqual(out["macro"]["state"], "TRANSITION")
+        clock.advance(0.15)
+        self.assertNotIn(brain.apply(combat, _make_tel())["macro"]["state"], ("TRANSITION", "TOWN"))
         self.assertEqual(brain.advance_step(persist=False).id, "a1_town")
         self.assertTrue(brain.decide(_make_tel())["control"]["pause_inputs"])
         self.assertEqual(brain.advance_step(persist=False).id, "a1_clearfell")

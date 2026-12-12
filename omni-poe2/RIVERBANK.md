@@ -74,9 +74,9 @@ text visible. A capture interruption clears pending votes. If a model result exp
 during the scan, the controller can still read the current pixels after discarding
 the old predictions. Confirmed town arrival pauses the starter route even with
 OCR off. This stop survives loading, capture interruptions, Space and toggling
-the macro. Press N in the HUD to advance beyond the town step. To replay
-Riverbank from the town step, press G to select the previous step. Return to
-Riverbank manually. Inputs stay paused until two consecutive readings show a
+the macro. Press N to advance one campaign step. To replay Riverbank after
+reaching town, press G and return to Riverbank manually. This also works with
+OCR off. Inputs stay paused until two consecutive readings show a
 combat HUD. The HUD alone cannot identify which combat area you entered.
 
 ## Return along a route

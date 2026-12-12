@@ -269,14 +269,13 @@ class CampaignMacroBrain:
         return nxt
 
     def prev_step(self, *, persist: bool = True) -> CampaignStep:
-        """Step back to the previous campaign milestone."""
+        """Step back, including a confirmed town visit without OCR progress."""
         with self._lock:
-            if self._idx > 0:
-                self._idx -= 1
-                replay = self._starter_monk and self._steps[self._idx].id == "a1_riverbank"
-                self._arrival = StarterStop(returning=replay)
+            replay = bool(self._town_stop())
+            self._idx = max(0, self._idx - 1)
             self._furthest_idx = self._idx
             cur = self._steps[self._idx]
+            self._arrival = StarterStop(returning=replay and cur.id == "a1_riverbank")
             self._clear_transient_state_locked()
             snap = self._next_save_snapshot_locked(cur.id)
         if persist:
