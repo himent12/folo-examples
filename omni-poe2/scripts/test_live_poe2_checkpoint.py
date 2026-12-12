@@ -63,11 +63,11 @@ class CheckpointTests(unittest.TestCase):
         s = Survival()
         scene = Encounter(0, route.walls, (), None, 0, 16 / 9, boss_active=True, boss_flash=(0.76, 0.10))
         self.assertFalse(s.update(0.12, 0.95, scene, route, (0, 1)).roll)
-        for t in (0.27, 0.45, 0.56, 0.61, 0.88, 1.16):
+        for t in (0.27, 0.45, 0.56, 0.61, 0.81, 0.88, 1.16):
             observed = replace(scene, time=t, boss_flash=None)
             move = s.update(t, 0.95, observed, route, (0, 1))
             self.assertTrue(move.boss)
-            self.assertEqual(move.roll, t == 0.56)
+            self.assertEqual(move.roll, t == 0.81)
         self.assertIsNone(s.update(1.39, 0.95, replace(scene, time=1.39, boss_flash=None), route, (0, 1)))
 
     def test_no_late_roll_after_stall_or_disappearing_bar(self):
@@ -96,11 +96,11 @@ class CheckpointTests(unittest.TestCase):
         self.assertFalse(s.update(0, 0.80, scene, route, (1, 0)).roll)
         # The actual body is now directly east, and a straight reversal
         # to pursue would land in the oncoming fissure.
-        for t in (0.7, 1.1, 1.4, 1.65):
+        for t in (0.7, 1.1, 1.23, 1.4, 1.64):
             seen = replace(scene, time=t, boss_flash=None, miller_xy=(0.78, 0.46))
             act = s.update(t, 0.8, seen, route, (1, 0))
             self.assertTrue(act.boss)
-            self.assertEqual(act.roll, t == 1.1)
+            self.assertEqual(act.roll, t == 1.23)
             self.assertAlmostEqual(act.direction[0], 0.0, places=5)
         self.assertIsNone(s.update(1.8, 0.80, seen, route, (1, 0)))
         self.assertIsNone(flank((0.70, 0.40), (0.61, 0.41), (0, 1), replace(route, clearance=(1,) * 8), (1, 0)))

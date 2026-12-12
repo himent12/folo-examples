@@ -227,6 +227,60 @@ class TestLivePoe2Zone(unittest.TestCase):
             ne[4:18, 540:740:2] = (155, 120, 52)
             self.assertIsNone(scan_zone(ne).boss_hp, msg=f"False boss on normal enemy mk={mk}")
 
+    def test_controller_combat_survives_a_bright_lower_right_plate(self):
+        f = _make_ctl_frame(zone="combat")
+        f[619:621, 955:1120] = 242
+        f[638:657, 1026:1048:2] = 155
+        self.assertEqual(scan_zone(f).zone, "combat")
+
+    def test_boss_hp_falls_back_when_layout_misclassified(self) -> None:
+        # Compact MK boss bar with a bottom-center toast banner spoofing ctl layout.
+        for hp in (0.0, 0.32, 0.405, 0.52, 0.59, 0.97):
+            f = _make_mk_frame(overlay=False)
+            f[619:621, 955:1120] = 156
+            f[635:638, 420:820] = (235, 225, 195)
+            f[638:690, 420:820] = (10, 10, 12)
+            f[:9, 570:708] = (142, 115, 48)
+            f[10:12, 397:883] = (118, 120, 118)
+            f[15:33, 397:883] = (8, 7, 8)
+            f[15:33, 397 : 397 + round(hp * 486)] = (121, 22, 34)
+            f[34:36, 397:883] = (90, 88, 84)
+            # Gold name printed across the center of the life bar.
+            f[19:28, 584:696:3] = (230, 128, 66)
+            cue = scan_zone(f)
+            self.assertEqual(cue.zone, "combat")
+            self.assertIsNotNone(cue.boss_hp)
+            assert cue.boss_hp is not None
+            self.assertAlmostEqual(cue.boss_hp, hp, delta=0.02)
+            self.assertAlmostEqual(scan_zone(f[::2, ::2]).boss_hp, hp, delta=0.025)
+        # Standard MK boss bar with bottom-center banner forcing ctl layout.
+        mk_banner = _make_mk_frame(zone="combat")
+        _draw_boss_bar(mk_banner, 0.65, mk=True)
+        mk_banner[635:638, 420:820] = (235, 225, 195)
+        mk_banner[638:690, 420:820] = (10, 10, 12)
+        cue = scan_zone(mk_banner)
+        self.assertEqual(cue.zone, "combat")
+        self.assertIsNotNone(cue.boss_hp)
+        assert cue.boss_hp is not None
+        self.assertAlmostEqual(cue.boss_hp, 0.65, delta=0.04)
+        # Controller boss bar with bright bottom-right edge forcing mk layout.
+        ctl_spoof = _make_ctl_frame(zone="combat")
+        _draw_boss_bar(ctl_spoof, 0.45, mk=False)
+        ctl_spoof[634:637, 925:1055] = (240, 235, 225)
+        ctl_spoof[637:685, 925:1055] = (8, 8, 10)
+        cue = scan_zone(ctl_spoof)
+        self.assertEqual(cue.zone, "combat")
+        self.assertIsNotNone(cue.boss_hp)
+        assert cue.boss_hp is not None
+        self.assertAlmostEqual(cue.boss_hp, 0.45, delta=0.04)
+        # Normal enemy + gold crown + bottom-center banner must stay rejected.
+        ne = _make_mk_frame(zone="combat")
+        _draw_normal_enemy_bar(ne, mk=True)
+        ne[4:18, 540:740:2] = (155, 120, 52)
+        ne[635:638, 420:820] = (235, 225, 195)
+        ne[638:690, 420:820] = (10, 10, 12)
+        self.assertIsNone(scan_zone(ne).boss_hp)
+
     def test_multi_resolution(self) -> None:
         for w, h in ((512, 288), (960, 540), (1280, 720), (1920, 1080)):
             f = _make_mk_frame(w, h, zone="combat")

@@ -325,6 +325,8 @@ class TapStatus:
     flask_ready: bool
     last_flask: tuple[float, float] | None
     last_dodge: float
+    # Keep the time across input pauses even when the life sample is discarded.
+    last_flask_at: float = -math.inf
 
 
 class DesktopController:
@@ -415,7 +417,12 @@ class DesktopController:
                 return None
             last = self._last_trigger.get("life_flask")
             ready = self.armed and (last is None or self._clock() - last >= self.cfg.flask_cooldown_s)
-            return TapStatus(ready, self._last_flask, self._last_trigger.get("dodge_roll", -math.inf))
+            return TapStatus(
+                ready,
+                self._last_flask,
+                self._last_trigger.get("dodge_roll", -math.inf),
+                last if last is not None else -math.inf,
+            )
 
     def set_armed(self, on: bool) -> None:
         with self._lock:

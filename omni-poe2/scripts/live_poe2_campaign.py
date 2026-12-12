@@ -361,7 +361,8 @@ class CampaignMacroBrain:
             river = step.id == "a1_riverbank"
             melee = self._starter_monk and river
             after_boss = bool(self._quest and self._quest.stage == "boss_bar_lost")
-            due = (now - self._last_scan_t) >= (min(self._scan_dt, 0.11) if melee else self._scan_dt)
+            interval = 0.064 if self._encounter and self._encounter.boss_active else 0.11
+            due = now - self._last_scan_t >= (min(self._scan_dt, interval) if melee else self._scan_dt)
             if frame_time is not None and self._timing.scan is not None and now - self._last_scan_t >= 0.04:
                 due |= frame_time - self._timing.scan >= 0.11
             avoid_dir = self._nav.avoid(now)
@@ -723,7 +724,6 @@ class CampaignMacroBrain:
                 return _attach(ctrl, "UNSTUCK", f"Obstacle recovery stage {recovery.stage}", force_valid=True, moving=True)
             return None
 
-        # 3. Urgent threats can interrupt any attack, including a skill windup.
         melee = self._starter_monk and step.id == "a1_riverbank"
         route = self._travel_sample.route if self._travel_sample else None
         if melee and (route is None or now - self._last_scan_t > 0.45):
@@ -775,7 +775,7 @@ class CampaignMacroBrain:
                 self._click_kind = ""
                 self._was_approaching_click = True
                 target, dx, dy, attack = command
-                walking = dx != 0 or dy != 0
+                walking = not attack and (dx != 0 or dy != 0)  # Circling can hold position.
                 if walking:
                     if recovery := _recover():
                         return recovery

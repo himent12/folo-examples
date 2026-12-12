@@ -6,9 +6,10 @@ from dataclasses import replace
 import numpy as np
 from live_poe2_campaign import CampaignMacroBrain
 from live_poe2_capture import parse_poe2_hud_orbs
+from live_poe2_control import TapStatus
 from live_poe2_encounter import Encounter, Target
 from live_poe2_path import MapRoute
-from live_poe2_survival import Survival, life_flask_fill, pack_roll_requested
+from live_poe2_survival import FlaskPlan, Survival, life_flask_fill, pack_roll_requested
 from PIL import Image
 from test_live_poe2_campaign import _FakeClock, _make_tel
 from test_live_poe2_riverbank import beach
@@ -25,6 +26,25 @@ def bottles(height: int):
 
 
 class SurvivalTests(unittest.TestCase):
+    def test_miller_healing_uses_confirmed_time_without_waiting_for_more_damage(self):
+        scene = Encounter(0, np.zeros((1, 1)), (), None, 0, 16 / 9, boss_active=True, flask=0.65)
+        for live in (True, False):
+            plan = FlaskPlan()
+            status = TapStatus(True, None, -10.0) if live else None
+            self.assertFalse(plan.request(0.6, scene, 0, status))
+            self.assertTrue(plan.request(0.35, scene, 0, status))
+            if live:
+                self.assertTrue(plan.request(0.35, scene, 0.03, status))
+                status = TapStatus(True, (0.0, 0.35), -10.0)
+            self.assertFalse(plan.request(0.23, scene, 1.24, status))
+            self.assertFalse(plan.request(0.35, scene, 1.4, status))
+            self.assertTrue(plan.request(0.23, scene, 1.4, status))
+            if live:
+                status = TapStatus(True, (1.4, 0.23), -10.0)
+            self.assertFalse(plan.request(0.49, scene, 3.99, status))
+            self.assertFalse(plan.request(0.49, replace(scene, flask=0.0), 4.1, status))
+            self.assertTrue(plan.request(0.49, scene, 4.1, status))
+
     def test_tooltip_over_life_uses_the_paired_player_bars(self):
         for offset, pixels in ((0, 56), (-9, 31), (6, 17)):
             a = beach()
@@ -127,6 +147,13 @@ class SurvivalTests(unittest.TestCase):
         self.assertTrue(tick(0.14))
         brain.reset_runtime()  # Pause before the next tick can acknowledge this dose.
         controller.release_all()
+        self.assertEqual(controller.tap_status.last_flask_at, clock())
+        resumed = replace(controller.tap_status, flask_ready=True)
+        arena = Encounter(
+            clock() + 1, np.zeros((1, 1)), (), None, clock() + 1, 16 / 9, boss_active=True, flask=0.60
+        )
+        self.assertFalse(FlaskPlan().request(0.48, arena, clock() + 1, resumed))
+        self.assertTrue(FlaskPlan().request(0.48, arena, clock() + 2.7, resumed))
         self.assertIsNone(controller.tap_status.last_flask)
         self.assertFalse(controller.tap_status.flask_ready)
         self.assertTrue(tick(0.50, 1.0))

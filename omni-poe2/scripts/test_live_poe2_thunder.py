@@ -93,6 +93,46 @@ class ThunderTests(unittest.TestCase):
             self.assertEqual(active(0.13), ["primary_attack"])
         self.assertEqual(active(0.13), ["secondary_skill"])
 
+    def test_model_cast_requires_a_fresh_confirmed_miller_and_yields_to_warning(self):
+        target = Target((0.615, 0.42), "FOLO", 0.88)
+        scene = Encounter(
+            1,
+            np.zeros((1, 1)),
+            (),
+            target,
+            1,
+            16 / 9,
+            thunder_frames=2,
+            boss_active=True,
+            miller_xy=target.xy,
+            pack=(target,),
+        )
+
+        def cast(action, sample):
+            return action.advance(
+                sample, sample.time, (0.50, 0.46), 0.95, boss=True, striking=False, approaching=True
+            )
+
+        weak = replace(target, score=0.65)
+        for changes in (
+            {"pack": ()},
+            {"target": weak, "pack": (weak,)},
+            {"rigid": True},
+            {"miller_xy": None},
+            {"seen": 0.98},
+            {"thunder_frames": 1},
+        ):
+            self.assertIsNone(cast(Thunder(), replace(scene, **changes)))
+        for danger in ({"boss_flash": target.xy}, {"dodge_prompt": True}):
+            action = Thunder()
+            aim, pressed = cast(action, scene)
+            self.assertTrue(pressed)
+            self.assertAlmostEqual(aim[1], target.xy[1] + 0.018)
+            self.assertIsNone(cast(action, replace(scene, time=1.09, seen=1.09, **danger)))
+            self.assertIsNone(cast(action, replace(scene, time=1.2, seen=1.2)))
+            self.assertIsNone(cast(action, replace(scene, time=4.80, seen=4.80)))
+            self.assertIsNotNone(cast(action, replace(scene, time=4.90, seen=4.90)))
+
     def test_boss_reach_and_interrupts_are_specific_to_the_body(self):
         target = Target((0.595, 0.46), "target outline", 0.92)
         scene = Encounter(
