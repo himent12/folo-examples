@@ -148,7 +148,10 @@ def _make_source(args: argparse.Namespace) -> ScreenCaptureSource | VideoFrameSo
         return ScreenCaptureSource(region=parse_region_arg(args.region))
     if args.monitor is not None:
         return ScreenCaptureSource(monitor=args.monitor)
-    return ScreenCaptureSource(window=args.window or "Path of Exile 2")
+    return ScreenCaptureSource(
+        window=args.window or "Path of Exile 2",
+        compact=bool(args.enable_control and not args.campaign_ocr),
+    )
 
 
 def _infer_flags_for_mode(mode: str, fast_actor_only: bool) -> tuple[bool, bool]:
@@ -279,7 +282,7 @@ class FastControlLoop:
     def snapshot(self) -> tuple[Any, dict[str, Any] | None, Any, Any, str | None, float, str, bool]:
         with self._lock:
             return (
-                self._frame, self._tel, self._imag, self._src_frame,
+                self._frame, self._controller.display_telemetry(self._tel), self._imag, self._src_frame,
                 self._err, self._hz, self._status_note, self._eof,
             )
 
@@ -368,6 +371,8 @@ class FastControlLoop:
                     with contextlib.suppress(Exception):
                         self._client.reset()
                 if fr is None:
+                    if self._macro is not None:
+                        self._macro.set_navigation_active(False)
                     self._controller.release_all()
                     if isinstance(src, VideoFrameSource) and not src.loop:
                         with self._lock:
@@ -409,6 +414,8 @@ class FastControlLoop:
                     tel, imag = self._client.infer(fr, **infer_kw)
                     pending_scan = None
                     if self._macro is not None and isinstance(tel, dict):
+                        self._macro.set_navigation_active(self._controller.navigation_active,
+                                                          disarmed=self._controller.enabled and not self._controller.armed)
                         det_boxes = tel.get("cur_boxes") if isinstance(tel.get("cur_boxes"), list) else None
                         pending_scan = self._macro.prepare_scan(fr_rgb, det_boxes=det_boxes, async_ocr=True)
                     dt = max(1e-4, time.perf_counter() - t0)
@@ -471,7 +478,7 @@ def run_headless(
     mode = getattr(args, "mode", None) or ("fast" if getattr(args, "fast_actor_only", False) else "mpc")
     build = get_build(getattr(args, "build", None)) if getattr(args, "build", None) else None
     build_note = format_build_note(build, int(getattr(args, "level", 45) or 45))
-    macro = build_macro_from_args(args)
+    macro = build_macro_from_args(args, clock=lambda: fi / src_fps)
     show_cursor = not bool(getattr(args, "no_cursor", False))
     try:
         ext, hud = LiveSignalExtractor(), HudRenderer(client.ready)
@@ -526,6 +533,7 @@ def run_headless(
                     fast_actor_ui=fa,
                     mode_ui=mode,
                     control_status="DRY-RUN" if show_cursor else "READ-ONLY",
+                    preview_time=fi / src_fps,
                     show_cursor=show_cursor,
                     build_note=build_note,
                     macro_note=macro.format_objective_note() if (macro is not None and macro.enabled) else "",

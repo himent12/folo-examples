@@ -469,16 +469,21 @@ Pass `--campaign` (or `--act <1..6>` / `--campaign-step <id>`) to layer a lightw
 on top of the 60+ Hz `FoloOmniModel` combat reflex loop (still strictly pure RGB screen pixels + opt-in user-space
 `SendInput` — zero memory reads, zero hooks):
 
-- **Instant 60+ Hz System-1 Combat Handoff (`COMBAT`):** Whenever `FoloOmniModel` sees enemies, AoEs, or projectiles
-  (or `risk >= 0.35` / `hp < 72%`), the macro brain passes 100% of raw 60+ Hz combat control straight through with a
-  `0.45 s` post-combat hysteresis window.
-- **Minimap Fog-of-War Explorer & Marker Navigation (`EXPLORE` / `TRANSITION` / `TOWN`):** Reads PoE2's top-right
-  corner minimap into 8 angular sectors to steer toward open walkable fog-of-war frontiers while tracking orange zone
-  exits, blue waypoints, and golden quest `!` markers; suppresses combat attacks inside town hubs.
-- **High-Value Loot Pickup (`LOOT`), Multi-Stage Wall Unstuck (`UNSTUCK`), Death Recovery (`RESPAWN`) & Menu Guard (`MENU`/`DIALOG`):**
-  Collects out-of-combat Unique/Rare/Currency loot plates (with a 2.2 s spatial timeout blacklist), escapes blocked
-  corners via `+90° + Dodge Roll` → `-90°` → `180°` sweeps when optical flow stalls, clicks *Resurrect at Checkpoint*
-  on death screens, and immediately pauses all automated inputs while inventory/passive/dialog panels are open.
+- **Combat** takes over immediately for enemies, AoEs, projectiles, risk of at least 0.35 or health below 72%.
+  The controller keeps combat active for 0.45 seconds after the threat clears.
+- **Exploration** in `live_poe2_navigation.py` waits for two independent minimap readings to confirm a turn.
+  Riverbank exploration favors the existing northeast route and ignores dark sectors behind the Monk.
+  Quest, doorway and town waypoint markers can still guide the character off that heading.
+- **Recovery** checks camera displacement between scans for both stalls and movement that loops back.
+  `UNSTUCK` tries one side of the original obstacle, the other side, then a short backstep. After three failed
+  attempts, `BLOCKED` releases inputs. Disarm with **F8**, reposition manually, then press **F8** again to retry.
+  **Space** in the HUD also resets navigation. Map and camera readings are estimates, so a clear path isn't guaranteed.
+- **WASD cursor motion** in `live_poe2_motion.py` eases into turns between model frames. Each intermediate
+  move checks focus, the window bounds, manual override, kill keys and the age of the target (150 ms maximum).
+  Click-to-move, attacks and precise interactions keep direct targeting. Large live windows use one area reduction
+  before inference and HUD rendering when control is enabled and campaign OCR is off. Aim stays in native coordinates.
+- **Loot, respawn and menus** use the existing 2.2 second timeout for unreachable Unique, Rare and Currency
+  loot, click *Resurrect at Checkpoint* on death screens and pause inputs on inventory, passive or dialog panels.
 - **Acts 1–3 Zone Route & Permanent Bonuses (+ Act 4 & Acts 5–6 Transition Milestones):** Tracks detailed zone-by-zone
   milestones and permanent character bonuses across Acts 1–3 plus Act 4 Kingsmarch/Karui and high-level Acts 5–6
   endgame transition placeholders (saved atomically to `~/.folo/poe2_campaign_state.json`), with optional non-blocking

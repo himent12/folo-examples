@@ -27,6 +27,8 @@ import weakref
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from live_poe2_motion import CursorGlide, Point, Rect, glide_mode
+
 # Standard IBM PC Set-1 hardware scan codes (used with KEYEVENTF_SCANCODE in Win32 SendInput).
 SCAN_CODES: dict[str, int] = {
     "esc": 0x01,
@@ -327,6 +329,9 @@ class DesktopController:
         self._tap_until: dict[str, float] = {}
         self._last_trigger: dict[str, float] = {}
         self._last_sent_cursor: tuple[int, int] | None = None
+        self._glide: CursorGlide | None = None
+        self._stop_glide = threading.Event()
+        self._glide_thread: threading.Thread | None = None
         self._takeover_until: float = 0.0
         self._status = "DRY-RUN" if not self.cfg.enable_control else "DISARMED [F8]"
         ref = weakref.ref(self)
@@ -357,6 +362,12 @@ class DesktopController:
         with self._lock:
             return self._status
 
+    @property
+    def navigation_active(self) -> bool:
+        """Allow preview simulations, and count live travel only when the dispatch gate is open."""
+        with self._lock:
+            return not self.enabled or (self.armed and self._status in ("ARMED [F8]", "MACRO PAUSED"))
+
     def set_armed(self, on: bool) -> None:
         with self._lock:
             if not self.cfg.enable_control or self._closed:
@@ -369,6 +380,7 @@ class DesktopController:
                 released = self.release_all()
             self._armed = want
             self._last_sent_cursor = None
+            self._glide = None
             self._takeover_until = 0.0
             if want:
                 self._status = "ARMED [F8]"
@@ -464,19 +476,114 @@ class DesktopController:
                     all_ok = False
             self._tap_until.clear()
             self._last_sent_cursor = None
+            self._glide = None
         return all_ok
 
     def close(self) -> None:
         with self._lock:
+            self._stop_glide.set()
             self._closed = True
             self._armed = False
             released = self.release_all()
             self._status = "CLOSED" if released else "RELEASE RETRY"
+        if self._glide_thread is not None:
+            self._glide_thread.join(timeout=0.5)
         if released:
             try:
                 atexit.unregister(self._atexit_cb)
             except Exception:
                 pass
+
+    def _focused_cursor(self, now: float) -> tuple[Rect, Point] | None:
+        """Shared focus and takeover gate for every model tick and intermediate mouse sample."""
+        rect = self._backend.get_focused_window_rect(self.cfg.window_title, self._target_hwnd)
+        if rect is None:
+            ok = self.release_all()
+            self._status = "UNFOCUSED" if ok else "RELEASE RETRY"
+            return None
+
+        # Human mouse-takeover guard: pause immediately if the human physically grabs the mouse.
+        cur_pos = self._backend.get_cursor_pos()
+        if self._last_sent_cursor is not None and cur_pos is not None:
+            moved = math.hypot(cur_pos[0] - self._last_sent_cursor[0], cur_pos[1] - self._last_sent_cursor[1])
+            if moved > self.cfg.takeover_px:
+                ok = self.release_all()
+                self._takeover_until = now + self.cfg.takeover_pause_s
+                self._status = "USER OVERRIDE" if ok else "RELEASE RETRY"
+                return None
+        if now < self._takeover_until:
+            ok = self.release_all()
+            self._status = "USER OVERRIDE" if ok else "RELEASE RETRY"
+            return None
+        if cur_pos is None:
+            self._status = "CURSOR UNKNOWN" if self.release_all() else "RELEASE RETRY"
+            return None
+        rx, ry, rw, rh = rect
+        if not (rx <= cur_pos[0] < rx + rw and ry <= cur_pos[1] < ry + rh):
+            self._status = "CURSOR OUTSIDE" if self.release_all() else "RELEASE RETRY"
+            return None
+        return rect, cur_pos
+
+    def _move(self, point: Point, cur_pos: Point, *, exact: bool = False) -> bool:
+        if math.dist(point, cur_pos) >= (1.0 if exact else self.cfg.cursor_deadzone_px):
+            if self._backend.move_mouse_abs(*point) is False:
+                self._status = "MOUSE WAIT" if self.release_all() else "RELEASE RETRY"
+                return False
+            self._last_sent_cursor = point
+        elif self._last_sent_cursor is None:
+            self._last_sent_cursor = cur_pos
+        return True
+
+    def _step_glide(self) -> None:
+        """Interpolate only a recent, still-authorized destination. Never press a key or button here."""
+        with self._lock:
+            glide = self._glide
+            if glide is None or not self.armed:
+                return
+            self.poll_global_hotkeys()
+            if self._glide is not glide or not self.armed:
+                return
+            now = float(self._clock())
+            focused = self._focused_cursor(now)
+            if focused is None:
+                return
+            rect, cur_pos = focused
+            if rect != glide.rect or now - glide.updated > 0.15:
+                self._status = "ARMED · WAIT" if self.release_all() else "RELEASE RETRY"
+                return
+            self._move(glide.step(now), cur_pos)
+
+    def _run_glide(self) -> None:
+        while not self._stop_glide.wait(1.0 / 120.0):
+            try:
+                self._step_glide()
+            except Exception:
+                self.set_armed(False)
+                return
+
+    def _aim(self, ctrl: dict[str, Any], now: float, rect: Rect, cur_pos: Point, target: Point) -> bool:
+        mode = glide_mode(ctrl) if self.cfg.move_style == "wasd" else None
+        if mode is None:
+            self._glide = None
+            return self._move(target, cur_pos, exact=True)
+        if self._glide is None or self._glide.rect != rect or now - self._glide.updated > 0.15:
+            self._glide = CursorGlide(cur_pos, rect, now)
+        self._glide.aim(target, mode, now)
+        # Only physical Win32 output needs a separate cadence. Test backends use the injected clock.
+        if self._uses_global_hotkeys and self._glide_thread is None:
+            self._glide_thread = threading.Thread(target=self._run_glide, name="folo-cursor", daemon=True)
+            self._glide_thread.start()
+        return self._move(self._glide.step(now), cur_pos)
+
+    def display_telemetry(self, tel: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Let the HUD show the actual eased cursor without modifying the model's target."""
+        with self._lock:
+            if not self._glide or self._last_sent_cursor is None or not tel or not isinstance(tel.get("control"), dict):
+                return tel
+            rx, ry, rw, rh = self._glide.rect
+            x, y = self._last_sent_cursor
+            ctrl = dict(tel["control"], aim_x=(x - rx) / max(1, rw - 1), aim_y=(y - ry) / max(1, rh - 1))
+            return dict(tel, control=ctrl)
 
     def apply(self, tel: dict[str, Any] | None) -> str:
         """Apply one 60 Hz telemetry/control tick safely; returns the live controller status label."""
@@ -494,25 +601,10 @@ class DesktopController:
                     self._status = "RELEASE RETRY"
                 return self._status
 
-            rect = self._backend.get_focused_window_rect(self.cfg.window_title, self._target_hwnd)
-            if rect is None:
-                ok = self.release_all()
-                self._status = "UNFOCUSED" if ok else "RELEASE RETRY"
+            focused = self._focused_cursor(now)
+            if focused is None:
                 return self._status
-
-            # Human mouse-takeover guard: pause immediately if the human physically grabs the mouse.
-            cur_pos = self._backend.get_cursor_pos()
-            if self._last_sent_cursor is not None and cur_pos is not None:
-                moved = math.hypot(cur_pos[0] - self._last_sent_cursor[0], cur_pos[1] - self._last_sent_cursor[1])
-                if moved > self.cfg.takeover_px:
-                    ok = self.release_all()
-                    self._takeover_until = now + self.cfg.takeover_pause_s
-                    self._status = "USER OVERRIDE" if ok else "RELEASE RETRY"
-                    return self._status
-            if now < self._takeover_until:
-                ok = self.release_all()
-                self._status = "USER OVERRIDE" if ok else "RELEASE RETRY"
-                return self._status
+            rect, cur_pos = focused
 
             if not isinstance(tel, dict) or not _strict_bool(tel.get("recommendation_valid", True), False):
                 ok = self.release_all()
@@ -535,9 +627,8 @@ class DesktopController:
             aim_y = _unit(ctrl.get("aim_y"), 0.46)
             tx = int(round(rx + aim_x * max(0, rw - 1)))
             ty = int(round(ry + aim_y * max(0, rh - 1)))
-            if self._last_sent_cursor is None or math.hypot(tx - self._last_sent_cursor[0], ty - self._last_sent_cursor[1]) >= self.cfg.cursor_deadzone_px:
-                if self._backend.move_mouse_abs(tx, ty) is not False:
-                    self._last_sent_cursor = (tx, ty)
+            if not self._aim(ctrl, now, rect, cur_pos, (tx, ty)):
+                return self._status
 
             kb = self.cfg.keybinds
             release_ok = True

@@ -7,6 +7,7 @@ import contextlib
 import math
 import sys
 import textwrap
+import time
 from collections import deque
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 from live_poe2_capture import HUD_H, HUD_W, clamp_unit, finite_float
+from live_poe2_motion import CursorGlide, glide_mode
 from live_poe2_overlay import draw_live_keybind_strip, draw_tactical_radar_pip, draw_virtual_cursor
 
 # ---- 1280x720 Layout (aligned with FOLO design/tokens.json dark surface scale) ----
@@ -438,6 +440,7 @@ class HudRenderer:
         self.hist_hp: deque[float] = deque(maxlen=48)
         self.hist_risk: deque[float] = deque(maxlen=48)
         self.hist_val: deque[float] = deque(maxlen=48)
+        self._preview_glide: CursorGlide | None = None
         self.prev_ti = -1
         self.anim_scores: list[float] = []
         self.prev_valid: list[bool] = []
@@ -466,8 +469,22 @@ class HudRenderer:
         horizon_ui: int = 2,
         status_note: str = "",
         error_msg: str | None = None,
+        preview_time: float | None = None,
     ) -> Image.Image:
         self.frame_seq += 1
+        ctrl = (tel or {}).get("control")
+        mode = glide_mode(ctrl) if isinstance(ctrl, dict) else None
+        if (not paused and mode and control_status in ("DRY-RUN", "DISARMED [F8]", "READ-ONLY")
+                and not ctrl.get("pause_inputs") and tel.get("recommendation_valid", True) is True):
+            now = time.monotonic() if preview_time is None else preview_time
+            if self._preview_glide is None:
+                self._preview_glide = CursorGlide((640, 360), (0, 0, HUD_W, HUD_H), now)
+            target = round(clamp_unit(ctrl.get("aim_x")) * HUD_W), round(clamp_unit(ctrl.get("aim_y")) * HUD_H)
+            self._preview_glide.aim(target, mode, now)
+            ax, ay = self._preview_glide.step(now)
+            tel = dict(tel, control=dict(ctrl, aim_x=ax / HUD_W, aim_y=ay / HUD_H))
+        else:
+            self._preview_glide = None
         canvas = Image.new("RGB", (HUD_W, HUD_H), BG)
         d = ImageDraw.Draw(canvas)
         hp = clamp_unit((tel or {}).get("hp_pct", 0.85), 0.85)

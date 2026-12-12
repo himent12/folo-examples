@@ -439,7 +439,9 @@ class ScreenCaptureSource:
         window: str | None = None,
         monitor: int | None = None,
         region: tuple[int, int, int, int] | None = None,
+        compact: bool = False,
     ) -> None:
+        self._compact = compact
         enable_dpi_awareness()
         self.window, self.monitor, self.region, self.status_note = window, monitor, region, ""
         self.target_hwnd: int | None = None
@@ -518,7 +520,11 @@ class ScreenCaptureSource:
         hwnd, bbox = found
         self.target_hwnd = hwnd
         self.status_note = f"Window '{self.window}' ({bbox[2]-bbox[0]}x{bbox[3]-bbox[1]})"
-        return self._grab(bbox)
+        frame = self._grab(bbox)
+        # A single area reduction before orb parsing, inference and rendering keeps the full field
+        # of view. The desktop input backend independently maps normalized points to the native rect.
+        factor = min(frame.width // HUD_W, frame.height // HUD_H) if self._compact else 1
+        return frame.reduce(factor) if factor >= 2 else frame
 
 
 class VideoFrameSource:

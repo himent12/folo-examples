@@ -508,7 +508,10 @@ class TestCampaignMacroBrain(unittest.TestCase):
             ok_move = exp_brain.apply(_base_frame(), _make_tel(cur_boxes=[], risk=0.0), obs_flow_speed=0.12)
             assert ok_move is not None
             self.assertEqual(ok_move["macro"]["state"], "EXPLORE")
-            self.assertEqual(exp_brain._unstuck_stage, 0)
+            self.assertEqual(exp_brain._nav.stage, 2)  # A single spike cannot reset recovery.
+            clk.advance(1.05)
+            exp_brain.apply(_base_frame(), _make_tel(cur_boxes=[], risk=0.0), obs_flow_speed=0.12)
+            self.assertEqual(exp_brain._nav.stage, 0)
 
     def test_menu_releases_on_first_frame_within_cache_window_without_calling_ocr(self) -> None:
         clk = _FakeClock()

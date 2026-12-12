@@ -107,7 +107,10 @@ fn real_clip_validation_and_pack_emit_truncated_and_reject_bad_inputs() {
     }
 
     let base_clip = sample_clip_meta("train_000", "train");
-    assert!(validate_real_clips("train", &[base_clip.clone()], root, IMG_SIZE, "dataset_meta.json").is_ok());
+    assert!(
+        validate_real_clips("train", std::slice::from_ref(&base_clip), root, IMG_SIZE, "dataset_meta.json")
+            .is_ok()
+    );
 
     // Reject out-of-range action (>= 8).
     let mut bad_act = base_clip.clone();
@@ -144,7 +147,14 @@ fn real_clip_validation_and_pack_emit_truncated_and_reject_bad_inputs() {
     write_rgb_png(&clip_dir.join("f000.png"), 64, 64);
     let bad_dim_clip = sample_clip_meta("train_000", "train");
     assert!(
-        validate_real_clips("train", &[bad_dim_clip.clone()], root, IMG_SIZE, "dataset_meta.json").is_err()
+        validate_real_clips(
+            "train",
+            std::slice::from_ref(&bad_dim_clip),
+            root,
+            IMG_SIZE,
+            "dataset_meta.json"
+        )
+        .is_err()
     );
     let staging2 = root.join("staging2");
     fs::create_dir_all(&staging2).unwrap();
