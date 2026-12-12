@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from live_poe2_path import MapRoute
+from live_poe2_path import MapRoute, clearance_in
 from live_poe2_volley import sidestep
+
+if TYPE_CHECKING:
+    from live_poe2_encounter import Encounter
 
 Vec = tuple[float, float]
 
@@ -42,11 +45,12 @@ def flank(
     previous: Vec,
     route: MapRoute,
     heading: Vec,
+    aspect: float = 16 / 9,
 ) -> Vec | None:
     """Steer tangentially as the boss turns. Avoid returning toward a delayed fissure."""
     if body is None:
         body = origin
-    dx, dy = (body[0] - 0.50) * 16 / 9, body[1] - 0.46
+    dx, dy = (body[0] - 0.50) * aspect, body[1] - 0.46
     distance = math.hypot(dx, dy)
     if distance < 0.055:
         return sidestep((origin[0], origin[1] - 0.055), route.clearance, heading, boss=True)
@@ -67,3 +71,112 @@ def flank(
         score = -1.6 * abs(toward - ideal) + 0.60 * continuity + 0.07 * min(10, free)
         choices.append((score, (x, y)))
     return max(choices)[1] if choices else None
+
+
+def circle(body: Vec, hero: Vec, aspect: float, route: MapRoute) -> Vec:
+    """Keep the Monk alongside the Miller and bias movement back toward his body."""
+    dx, dy = (body[0] - hero[0]) * aspect, body[1] - hero[1] + 0.026
+    if math.hypot(dx, dy) < 0.025:
+        return 0.0, 0.0
+    for sign in (1, -1):
+        lane = (0.63 * dx - sign * dy, 0.63 * dy + sign * dx)
+        if clearance_in(route, lane) >= 3:
+            return lane
+    return 0.0, 0.0
+
+
+class MillerDodge:
+    """Track a single warning across scans, independently of the current health or target."""
+
+    def __init__(self) -> None:
+        self.flash_at = self.turned = self.contact = self.last_close = -math.inf
+        self.warning: Vec | None = None
+        self.side: Vec | None = None
+        self.delay = 0.0
+        self.light: Vec | None = None
+        self.requested = -math.inf
+
+    def _cross(
+        self, now: float, body: Vec | None, route: MapRoute, heading: Vec, last_roll: float, aspect: float
+    ) -> tuple[Vec, bool] | None:
+        warning = self.warning
+        if warning is None:
+            return None
+        if self.side is None or clearance_in(route, self.side) < 3:
+            self.side = sidestep(warning, route.clearance, heading, boss=True)
+            self.turned = now
+        if self.side is None:
+            return None
+        age = now - self.flash_at
+        # Follow the turn in the windup. A last-moment reversal sends the
+        # Monk back into the impact, so keep the final direction if open.
+        if age < self.delay - 0.08 and now - self.turned >= 0.25 and last_roll < self.flash_at:
+            origin = warning[0], warning[1] + 0.055
+            self.side = flank(body, origin, self.side, route, heading, aspect) or self.side
+            self.turned = now
+        if clearance_in(route, self.side) < 3:
+            return None
+        due = self.delay <= age <= self.delay + 0.24 and now - last_roll > 0.61
+        return self.side, due and last_roll < self.flash_at + 0.38
+
+    def update(
+        self,
+        scene: Encounter,
+        now: float,
+        hp: float,
+        route: MapRoute,
+        heading: Vec,
+        last_roll: float,
+        hurt: float,
+    ) -> tuple[Vec, bool] | None:
+        """Return a clear movement lane and whether to request Space on the current tick."""
+        if not 0 <= now - scene.time < 0.15:
+            return None
+        body = scene.miller_xy
+        if scene.boss_flash and scene.time - self.flash_at > 1.85:
+            self.flash_at = self.turned = scene.time
+            self.warning = scene.boss_flash
+            self.side = None
+            self.light = None
+            x, y = body or (self.warning[0], self.warning[1] + 0.055)
+            # A charge from a distance arrives sooner than a close slam.
+            self.delay = 1.225 if math.hypot((x - 0.50) * scene.aspect, y - 0.46) < 0.39 else 0.80
+        age = now - self.flash_at
+        distance = math.hypot((body[0] - 0.50) * scene.aspect, body[1] - 0.46) if body else math.inf
+        if age < (1.65 if self.delay > 1.0 else 1.36):
+            if age < 0.46 and distance < 0.205 and hp > 0.32 and self.delay > 1.0:
+                return None
+            return self._cross(now, body, route, heading, last_roll, scene.aspect)
+
+        # A repeat basic swing is plausible only during uninterrupted
+        # close contact. A minion or a distant boss cannot start this clock.
+        if (
+            self.light
+            and self.requested <= last_roll
+            and 0 <= now - last_roll < 0.24
+            and clearance_in(route, self.light) >= 3
+        ):
+            return self.light, False
+        if (
+            not body
+            or distance >= 0.216
+            or scene.rigid
+            or not scene.target
+            or not scene.on_miller(scene.target)
+            or scene.seen != scene.time
+            or scene.target.source not in ("FOLO", "target outline", "health bar")
+        ):
+            self.contact = -math.inf
+            return None
+        if self.contact == -math.inf or scene.time - self.last_close > 0.36:
+            self.contact = scene.time
+        self.last_close = scene.time
+        if distance >= 0.20 or now - last_roll <= 1.59 or age < 2.32:
+            return None
+        if not (1.21 < now - hurt < 1.53 or now - max(self.contact, last_roll) > 1.51):
+            return None
+        side = sidestep((body[0], body[1] - 0.045), route.clearance, heading, boss=True)
+        if side is None or clearance_in(route, side) < 3:
+            return None
+        self.light, self.requested = side, now
+        return side, True

@@ -14,7 +14,7 @@ from live_poe2_capture import (
     unit_spectrum,
 )
 from live_poe2_checkpoint import checkpoint_foot
-from live_poe2_miller import locate_miller
+from live_poe2_miller import circle, locate_miller
 from live_poe2_path import MapRoute, clearance_in
 from live_poe2_quills import Quills, scan_quills
 from live_poe2_rigidity import SceneHistory
@@ -927,6 +927,13 @@ def melee_command(
     in_reach = 0.163 if striking else 0.145
     if encounter.on_miller(t) and encounter.time == encounter.seen:
         in_reach = _MILLER_REACH
+        if route and encounter.miller_xy and distance <= in_reach and not encounter.rigid:
+            # A fresh body can support a moving strike. Aim below the
+            # bounding-box center to allow for the club overhead.
+            if t.source == "FOLO":
+                t = Target((t.xy[0], t.xy[1] + 0.018), t.source, t.score)
+            sx, sy = circle(encounter.miller_xy, hero, encounter.aspect, route)
+            return t, sx, sy, True
     if distance <= in_reach:
         if encounter.rigid and t.source == "FOLO":
             return None

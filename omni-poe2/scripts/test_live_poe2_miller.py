@@ -1,9 +1,17 @@
 """Boss-only flash detection and escape on synthetic Riverbank scenes."""
 
 import unittest
+from dataclasses import replace
 
 import numpy as np
-from live_poe2_encounter import arena_reposition, melee_command, observe
+from live_poe2_control import TapStatus
+from live_poe2_encounter import (
+    Encounter,
+    Target,
+    arena_reposition,
+    melee_command,
+    observe,
+)
 from live_poe2_path import MapRoute
 from live_poe2_survival import Survival
 from test_live_poe2_riverbank import beach
@@ -108,8 +116,6 @@ class MillerTests(unittest.TestCase):
         self.assertFalse(observe(frame, [], 3.0, None, boss_active=True).dodge_prompt)
 
     def test_failed_tutorial_keypress_retries_until_confirmed(self):
-        from dataclasses import replace
-
         from live_poe2_control import ControllerConfig, DesktopController
         from live_poe2_navigation import make_nav_control
         from test_live_poe2_campaign import _FakeClock, _make_tel
@@ -150,6 +156,63 @@ class MillerTests(unittest.TestCase):
         self.assertIsNone(guard.update(now, 0.73, scene, route, (1, 0), tap_status=controller.tap_status))
         self.assertEqual(backend.events.count(("key", ("space", True))), 1)
 
+    def test_delayed_slam_retries_only_the_unacknowledged_press(self):
+        route = MapRoute((1, 0), None, np.zeros((1, 1)), (), None, (8,) * 8)
+        target = Target((0.585, 0.44), "FOLO", 0.92)
+        scene = Encounter(0, route.walls, (), target, 0, 16 / 9, boss_active=True, miller_xy=target.xy)
+        guard = Survival()
+
+        def step(t, last=-10.0, *, blocked=False, age=0):
+            now = replace(scene, time=t - age, seen=t - age, boss_flash=target.xy if not t else None)
+            lanes = replace(route, clearance=(1,) * 8) if blocked else route
+            return guard.update(t, 0.75, now, lanes, (1, 0), tap_status=TapStatus(True, None, last))
+
+        self.assertIsNone(step(0))
+        self.assertFalse(guard.can_wind_up(0.35))
+        self.assertFalse(step(0.89).roll)
+        self.assertIsNone(step(1.23, blocked=True))
+        self.assertIsNone(step(1.25, age=0.18))
+        self.assertTrue(step(1.27).roll)
+        self.assertTrue(step(1.32).roll)
+        self.assertFalse(step(1.35, 1.33).roll)
+        self.assertTrue(guard.can_wind_up(1.7))
+
+    def test_repeat_swing_needs_continuous_real_contact(self):
+        lanes = MapRoute((1, 0), None, np.zeros((1, 1)), (), None, (8,) * 8)
+        target = Target((0.58, 0.43), "FOLO", 0.94)
+        scene = Encounter(0, lanes.walls, (), target, 0, 16 / 9, boss_active=True, miller_xy=target.xy)
+        for change in ({"rigid": True}, {"miller_xy": None}, {"boss_active": False}, {"seen": -1}):
+            guard = Survival()
+            for i in range(18):
+                t = i * 0.10
+                current = replace(scene, time=t, seen=t)
+                if i == 12:
+                    current = replace(current, **change)
+                self.assertIsNone(guard.update(t, 0.8, current, lanes, (1, 0)))
+        guard = Survival()
+        for i in range(17):
+            scene = replace(scene, time=i * 0.1, seen=i * 0.1)
+            move = guard.update(scene.time, 0.8, scene, lanes, (1, 0))
+            if i < 16:
+                self.assertIsNone(move)
+        self.assertTrue(move.boss and move.roll)
+        scene = replace(scene, time=1.7, seen=1.7)
+        self.assertFalse(guard.update(1.7, 0.8, scene, lanes, (1, 0)).roll)
+
+    def test_moving_strike_respects_clearance_and_body_evidence(self):
+        lanes = MapRoute((1, 0), None, np.zeros((1, 1)), (), None, (8,) * 8)
+        target = Target((0.58, 0.43), "FOLO", 0.94)
+        scene = Encounter(0, lanes.walls, (), target, 0, 16 / 9, boss_active=True, miller_xy=target.xy)
+        hero = (0.5, 0.46)
+        aim, dx, dy, swing = melee_command(scene, 0, hero, lanes)
+        self.assertTrue(swing and dy > 0 and dx > 0)
+        self.assertAlmostEqual(aim.xy[1], target.xy[1] + 0.018)
+        self.assertEqual(
+            melee_command(scene, 0, hero, replace(lanes, clearance=(1,) * 8))[1:], (0.0, 0.0, True)
+        )
+        self.assertIsNone(melee_command(replace(scene, rigid=True), 0, hero, lanes))
+        self.assertFalse(melee_command(replace(scene, miller_xy=None), 0, hero, lanes)[3])
+
     def test_warnings_cross_the_attack_and_respect_walls_and_cooldown(self):
         guard = Survival()
 
@@ -168,5 +231,6 @@ class MillerTests(unittest.TestCase):
         self.assertIsNone(act(0.3, (1,) * 8))
         self.assertIsNone(act(1.7, narrow))
         self.assertFalse(act(2.0, narrow).roll)
-        self.assertTrue(act(3.05, narrow).roll)
-        self.assertFalse(act(3.10, narrow).roll)
+        self.assertFalse(act(3.05, narrow).roll)
+        self.assertTrue(act(3.23, narrow).roll)
+        self.assertFalse(act(3.33, narrow).roll)

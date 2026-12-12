@@ -124,24 +124,38 @@ class Thunder:
             return None
         # The hit arrives about 0.9 s after the press. A shorter hold here
         # queues the primary attack before the lightning actually lands.
+        if seen.boss_flash or seen.dodge_prompt:
+            self.cancel()
+            return None
         if self.aim and 0 <= age < 0.90:
             return self.aim, age < 0.115
         self.aim = None
         target = seen.target
         if (
             not safe_window
-            or seen.boss_flash is not None
-            or seen.dodge_prompt
             or target is None
-            or age < 1.65
+            or age < (3.85 if boss or seen.boss_active else 1.65)
             or not 0.32 <= mana <= 1.0
             or seen.seen != seen.time
         ):
             self.cancel()
             return None
         if boss or seen.boss_active:
-            if not seen.on_miller(target):
+            if not seen.on_miller(target) or seen.rigid:
                 return None
+            if target.source == "FOLO":
+                # Require the current attackable pack and a localized
+                # body. A model proposal or nameplate alone cannot cast.
+                body = seen.miller_xy
+                if not body or not (striking or approaching) or target not in seen.pack:
+                    return None
+                x, y = body
+                if target.score < 0.76 or math.hypot((x - hero[0]) * seen.aspect, y - hero[1] + 0.026) > 0.238:
+                    return None
+                self.started = now
+                self.aim = x, y + 0.018
+                self.group = None
+                return self.aim, True
         elif target.source == "FOLO" and (striking or approaching):
             # A red bar appears only after the first hit. Two observations
             # of a tight, advancing group let us begin the cast before contact.

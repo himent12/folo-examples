@@ -472,6 +472,8 @@ Pass `--campaign` (or `--act <1..6>` / `--campaign-step <id>`) to add campaign d
 
 The [Riverbank field guide](RIVERBANK.md) covers video replay, return routes, the encounter
 policy and its offline training command, and the HUD states for the Miller and town transition.
+The starter Monk can circle during a basic attack and time a roll from the Miller's red warning.
+Keep the corner map visible so the controller can check room to move on either side.
 
 Use `--campaign-step a1_riverbank --build ice_strike_monk --level 1 --move-style wasd`.
 Keep the corner map visible and bind the basic attack to the left mouse button and life flask to **1**.

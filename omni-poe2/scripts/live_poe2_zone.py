@@ -144,12 +144,9 @@ def _detect_skill_mode(rgb: np.ndarray, layout: str) -> str:
 
 
 def _detect_boss_hp(rgb: np.ndarray, layout: str) -> float | None:
-    if layout == "ctl":
-        specs = (_BOSS_CTL,)
-    elif layout in ("small", "mk"):
-        specs = (_BOSS_SMALL, _BOSS_MK)
-    else:
-        specs = (_BOSS_SMALL, _BOSS_MK, _BOSS_CTL)
+    # Check the classified layout first, then fall back to the other layout's
+    # boss bar in case a bottom banner (e.g. "Out Of Flask Charges") spoofed it.
+    specs = (_BOSS_CTL, _BOSS_SMALL, _BOSS_MK) if layout == "ctl" else (_BOSS_SMALL, _BOSS_MK, _BOSS_CTL)
     sy, sx, bx_s = (
         (2 if rgb.shape[0] >= 540 else 1),
         (4 if rgb.shape[1] >= 1000 else 1),
@@ -178,7 +175,13 @@ def _detect_boss_hp(rgb: np.ndarray, layout: str) -> float | None:
         _, lg, lb = _rgb16(rgb, by0, by1, lx0, lx1, sy, sx)
         if float(lg.mean()) >= 32.0 or float(lb.mean()) >= 42.0:
             continue
-        r, g, b = _rgb16(rgb, by0, by1, bx0, bx1, sy, bx_s)
+        # On the compact bar the gold letters occupy the lower rows.
+        # Read the strip just above them so the title cannot bridge an
+        # empty stretch and hold the estimate near 61% life.
+        if cy0 == 0 and rgb.shape[0] >= 540:
+            r, g, b = _rgb16(rgb, 0.0225, 0.0265, bx0, bx1, 1, bx_s)
+        else:
+            r, g, b = _rgb16(rgb, by0, by1, bx0, bx1, sy, bx_s)
         col_ok = ((r > 62) & ((r - g) > 32) & ((r - b) > 25)).mean(axis=0) >= 0.35
         max_gap, end_c, gap = max(2, int(col_ok.size * 0.03)), 0, 0
         for ci, ok in enumerate(col_ok):

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from live_poe2_checkpoint import CheckpointRetreat
 from live_poe2_control import ControllerConfig, TapStatus
-from live_poe2_miller import flank
+from live_poe2_miller import MillerDodge
 from live_poe2_path import MapRoute, clearance_in
 from live_poe2_steps import _finite
 from live_poe2_volley import sidestep
@@ -31,8 +31,8 @@ class FlaskPlan:
     def reset(self, now: float) -> None:
         """A pause can precede acknowledgement. Discard every pre-pause life sample."""
         self.confirmed_at = now
-        self.last_hp = 1.0
         self.simulated_at = -math.inf
+        self.last_hp = 1.0
 
     def request(self, hp: float, scene: Encounter | None, now: float, status: TapStatus | None) -> bool:
         """Use the dispatcher's actual cooldown in live play and simulate it in offline replays."""
@@ -48,9 +48,16 @@ class FlaskPlan:
         if not ready or (fill is not None and fill < 0.10):
             return False
         threshold = 0.72 if fill is None else (0.54 if fill < 0.39 else 0.64)
-        if scene and scene.boss_active and fill is not None and fill >= 0.39:
-            threshold = 0.76
-        if 0.0 < hp < threshold and hp <= self.last_hp - 0.14:
+        boss = bool(scene and scene.boss_active)
+        if boss:
+            # Reserve charges for heavy hits. Allow a second confirmed
+            # dose sooner if a follow-up takes life below a third.
+            last = status.last_flask if status else None
+            elapsed = now - (last[0] if last else self.simulated_at)
+            if elapsed < (1.26 if hp < 0.29 else 2.60):
+                return False
+            threshold = 0.574
+        if 0.0 < hp < threshold and (boss or hp <= self.last_hp - 0.14):
             if status is None:
                 self.last_hp, self.simulated_at = hp, now
             return True
@@ -210,13 +217,11 @@ class Survival:
         self._away: Vec | None = None
         self._empty_since: float | None = None
         self._sidestep: Vec | None = None
-        self._cross_until = self._last_flash = -math.inf
-        self._roll_due = math.inf
-        self._boss_dodge = False
+        self._cross_until = -math.inf
+        self._miller = MillerDodge()
         self._leaving_pack = False
         self._airborne = False
         self._prompt_since: float | None = None
-        self._warning_origin: Vec | None = None
         self._retreat = CheckpointRetreat()
 
     def _evade_quill(
@@ -234,7 +239,7 @@ class Survival:
         if direction is None:
             return None
         self._sidestep = direction
-        self._boss_dodge = self._leaving_pack = False
+        self._leaving_pack = False
         self._airborne = airborne
         self._cross_until = now + 0.48
         if tap_status is None:
@@ -243,7 +248,7 @@ class Survival:
 
     def can_wind_up(self, now: float) -> bool:
         """Avoid starting a slow attack immediately after a hit or during a delayed slam."""
-        return now - self._hurt >= 0.43 and now >= self._cross_until
+        return now - self._hurt >= 0.43 and now >= self._cross_until and now - self._miller.flash_at >= 1.65
 
     def update(
         self,
@@ -296,55 +301,24 @@ class Survival:
             if free >= 4 and self._last_roll < self._prompt_since and now - self._last_roll > 0.7:
                 i = route.clearance.index(free)
                 self._sidestep = (math.cos(i * math.pi / 4), math.sin(i * math.pi / 4))
-                self._boss_dodge = True
-                self._warning_origin = None
-                self._roll_due = math.inf
-                self._last_flash = self._last_roll = now
+                self._miller = MillerDodge()
+                self._last_roll = now
                 self._cross_until = now + 0.60
+                self._leaving_pack = self._airborne = False
                 return Withdrawal(self._sidestep, roll=True, boss=True)
-        # A glowing ring is an early warning. The Miller can turn to track a
-        # roll for about a second before the charge or slam lands. Start on a
-        # tangent and spend the single roll nearer commitment, even if a
-        # minion or a health change would otherwise interrupt the manoeuvre.
-        if (
-            scene.boss_active
-            and scene.boss_flash
-            and 0 <= now - scene.time < 0.19
-            and now - self._last_flash > 1.78
-            and not scene.dodge_prompt
-        ):
-            warning = scene.boss_flash
-            direction = sidestep(warning, route.clearance, heading, boss=True)
-            if direction is not None:
-                self._sidestep = direction
-                self._boss_dodge = True
-                self._warning_origin = warning[0], warning[1] + 0.055
-                self._last_flash = scene.time
-                # The opening rush from the barricade is faster than the
-                # close tracking slam. All timing is in capture seconds.
-                far = math.hypot((warning[0] - 0.5) * scene.aspect, warning[1] - 0.405) > 0.44
-                self._roll_due = scene.time + (0.55 if far else 1.02)
-                self._cross_until = scene.time + (1.36 if far else 1.73)
-        if self._boss_dodge and self._sidestep:
-            if scene.boss_active and now < self._cross_until and 0 <= now - scene.time <= 0.25:
-                # Continue in the same direction through the roll. Recompute
-                # the tangent if the boss turns or the shoreline closes in.
-                if self._warning_origin is not None and (
-                    (now - self._last_flash >= 0.32 and now - self._last_roll > 0.40)
-                    or clearance_in(route, self._sidestep) < 3
-                ):
-                    side = flank(scene.miller_xy, self._warning_origin, self._sidestep, route, heading)
-                    if side is not None:
-                        self._sidestep = side
-                if clearance_in(route, self._sidestep) >= 3:
-                    roll = self._roll_due <= now <= self._roll_due + 0.25 and now - self._last_roll >= 1.20
-                    if roll and tap_status is None:
-                        self._last_roll = now
-                        self._roll_due = math.inf
-                    return Withdrawal(self._sidestep, roll, boss=True)
-            self._boss_dodge = False
+        if scene.boss_active and self._sidestep and not (self._airborne or self._leaving_pack):
+            if now < self._cross_until and clearance_in(route, self._sidestep) >= 3:
+                return Withdrawal(self._sidestep, boss=True)
             self._sidestep = None
-            self._roll_due = math.inf
+        if scene.boss_active and not scene.dodge_prompt:
+            dodge = self._miller.update(scene, now, hp, route, heading, self._last_roll, self._hurt)
+            if dodge:
+                side, roll = dodge
+                if roll and tap_status is None:
+                    self._last_roll = now
+                return Withdrawal(side, roll, boss=True)
+        if not scene.boss_active and max(self._miller.flash_at, self._miller.last_close) > -math.inf:
+            self._miller = MillerDodge()
         # An incoming quill can outlive its source and arrive between consecutive
         # strikes. Keep moving across its path even if the first hit lowered life.
         rays = scene.quills if not scene.boss_active else None

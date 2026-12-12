@@ -132,6 +132,11 @@ def build_controller_from_args(args: argparse.Namespace, build: dict[str, Any] |
         window_title=getattr(args, "window", None) or "Path of Exile 2",
         move_style=move_style,
         keybinds=kb,
+        tap_duration_s=(
+            0.085 if getattr(args, "build", None) == "ice_strike_monk"
+            and getattr(args, "campaign_step", None) == "a1_riverbank"
+            and move_style == "wasd" else ControllerConfig.tap_duration_s
+        ),
     )
     return DesktopController(cfg)
 

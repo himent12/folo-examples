@@ -68,9 +68,22 @@ large boxes, so a fading minion cannot hide a different boss candidate. A new
 outline or health bar can restore a target.
 The comparison needs distinct earlier scans, even when scans slow to about four
 per second. A still, unhighlighted enemy can be missed. Flash effects, a customized
-HUD, occlusion, or a dark overlay can also hide cues. The Miller's crimson warning is useful for
-heavy attacks. Ordinary swings can arrive without it. A visible dry bottle only says
+HUD, occlusion, or a dark overlay can also hide cues. A visible dry bottle only says
 that there is no usable dose. It does not reveal the exact remaining charge count.
+
+During the Miller fight the Monk can circle a confirmed target while striking.
+A crimson warning starts a sidestep. The controller aims to roll about 1.2 seconds
+after a close warning or 0.8 seconds after a distant warning, provided the map still
+shows an open lane. Range is a guess about which attack is coming. The tutorial
+prompt takes priority and requests an immediate roll. Ordinary swings can arrive
+without a warning, so the Monk also watches the time spent in close contact and
+the time since the last hit. These timings can miss, especially in a crowd.
+
+The Monk reserves healing for life below 57.4% during the fight. It allows
+2.6 seconds for a dose to work, shortened to 1.26 seconds below 29% life.
+Falling Thunder needs a safe opening, enough mana and a current target near
+the Miller. A new warning interrupts the cast. The boss bar reader checks
+both HUD layouts in case a flask notification hides the usual layout cues.
 
 When a Porcupine Crab fires, the Monk can react to the windup or to a burning
 quill in flight. The tracker compares successive views after accounting for camera
