@@ -105,13 +105,15 @@ def scan_windup(
     return best
 
 
-def sidestep(source: Vec, clearance: tuple[int, ...], heading: Vec, *, boss: bool = False) -> Vec | None:
-    """Step across the firing line, with a small forward bias to close the gap."""
+def sidestep(
+    source: Vec, clearance: tuple[int, ...], heading: Vec, *, boss: bool = False, airborne: bool = False
+) -> Vec | None:
+    """Close the gap on a windup, then favour crossing the line of a projectile in flight."""
     dx = (source[0] - 0.5) * 16 / 9
     # A boss warning flares near its shoulders. Estimate its centre before choosing a tangent.
     dy = source[1] - 0.46 + (0.055 if boss else 0.0)
     radius = math.hypot(dx, dy)
-    if radius < (0.035 if boss else 0.132):
+    if radius < (0.035 if boss else 0.075 if airborne else 0.132):
         return None
     choices = []
     for i, free in enumerate(clearance):
@@ -123,7 +125,7 @@ def sidestep(source: Vec, clearance: tuple[int, ...], heading: Vec, *, boss: boo
         if abs(toward) > 0.842 or (boss and toward > 0.40):
             continue
         value = (
-            (-0.65 if boss else 1.75) * toward
+            (-0.65 if boss else 0.0 if airborne else 1.75) * toward
             + 1.4 * abs(x * dy - y * dx) / radius
             + 0.28 * (x * heading[0] + y * heading[1])
             + min(free, 10) * 0.075

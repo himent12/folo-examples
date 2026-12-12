@@ -488,6 +488,9 @@ and **F9** or **Esc** releases controls. Keep the game in the foreground.
   Only class 1 gets the lower 0.14 cutoff. The engine separates candidates at or below 0.25 from
   the usual boxes before scoring risk or actions. The Monk checks for independent nearby motion
   before using one. A proposal by itself never triggers a strike.
+- **Volley warnings** in `live_poe2_quills.py` track orange streaks closing on the Monk.
+  These screen cues complement the crab windup check in `live_poe2_volley.py`. A visible
+  projectile can trigger a roll across its path even if the crab is off screen.
 - **Exploration** in `live_poe2_path.py` locates the orange player pin, traces nearby walls and searches
   connected floor in all eight directions. The planner carries its destination across map scrolls,
   uses rock texture to close gaps hidden by the pin and checks single-file openings before stopping.

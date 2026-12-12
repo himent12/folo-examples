@@ -322,6 +322,24 @@ class Survival:
             self._boss_dodge = False
             self._sidestep = None
             self._roll_due = math.inf
+        # An incoming quill can outlive its source and arrive between consecutive
+        # strikes. Keep moving across its path even if the first hit lowered life.
+        ray = scene.quills.incoming if scene.quills and not scene.boss_active else None
+        charge = scene.windup
+        source = ray or (charge.xy if charge and not critical and charge.ready(now) else None)
+        if source and 0 <= now - scene.time < 0.15 and now - self._last_roll >= 1.20:
+            direction = sidestep(source, route.clearance, heading, airborne=ray is not None)
+            if direction is not None:
+                self._sidestep = direction
+                self._boss_dodge = self._leaving_pack = False
+                self._cross_until = now + 0.48
+                if tap_status is None:
+                    self._last_roll = now
+                return Withdrawal(direction, roll=True, volley=True)
+        if self._sidestep and not self._leaving_pack and now < self._cross_until:
+            if not scene.boss_active and clearance_in(route, self._sidestep) >= 3:
+                return Withdrawal(self._sidestep, volley=True)
+            self._sidestep = None
         if self._empty_since is not None and scene.flask is not None and 0 < hp < 0.55:
             retreat = self._retreat.update(now, scene.time, scene.checkpoint, route, away)
             if retreat is not None:
@@ -345,18 +363,8 @@ class Survival:
         if not critical:
             self._away = None
             self._until = -math.inf
-            charge = scene.windup
-            if charge and 0 <= now - scene.time < 0.19 and charge.ready(now) and now - self._last_roll >= 1.20:
-                direction = sidestep(charge.xy, route.clearance, heading)
-                if direction is not None:
-                    self._sidestep = direction
-                    self._boss_dodge = False
-                    self._leaving_pack = False
-                    self._cross_until = now + 0.48
-                    self._last_roll = now
-                    return Withdrawal(direction, roll=True, volley=True)
             if self._sidestep and now < self._cross_until and clearance_in(route, self._sidestep) >= 3:
-                return Withdrawal(self._sidestep, volley=not self._leaving_pack, crowd=self._leaving_pack)
+                return Withdrawal(self._sidestep, crowd=True)
             self._sidestep = None
             # A learned roll vote alone is insufficient. An isolated large
             # target can have the same score as a genuine encirclement.
