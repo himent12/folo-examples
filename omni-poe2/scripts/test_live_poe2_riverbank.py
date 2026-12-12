@@ -492,7 +492,10 @@ class StarterMonkTests(unittest.TestCase):
     def test_slow_pixel_scan_does_not_consume_campaign_actions(self) -> None:
         self._assert_expired_before_commit(slow_scan=True)
 
-    def _assert_expired_before_commit(self, *, slow_scan):
+    def test_scan_exception_suspends_navigation_before_next_capture(self):
+        self._assert_expired_before_commit(slow_scan=False, fail_scan=True)
+
+    def _assert_expired_before_commit(self, *, slow_scan, fail_scan=False):
         clock = _FakeClock()
         frame = Image.fromarray(beach())
         checked, finish = threading.Event(), threading.Event()
@@ -513,7 +516,7 @@ class StarterMonkTests(unittest.TestCase):
 
         class Client:
             def infer(self, frame, **kwargs):
-                if not slow_scan:
+                if not slow_scan and not fail_scan:
                     clock.advance(0.2)
                 return _make_tel(), None
 
@@ -525,6 +528,8 @@ class StarterMonkTests(unittest.TestCase):
         original = brain.prepare_scan
 
         def prepare(*args, **kwargs):
+            if fail_scan:
+                raise ValueError("invalid scan")
             result = original(*args, **kwargs)
             if slow_scan:
                 clock.advance(0.2)
@@ -546,8 +551,12 @@ class StarterMonkTests(unittest.TestCase):
             )
             try:
                 self.assertTrue(checked.wait(timeout=1), loop.snapshot()[4])
-                self.assertIn("expired", loop.snapshot()[6])
-                self.assertEqual(brain.prepare_scan.call_count, int(slow_scan))
+                if fail_scan:
+                    self.assertEqual(loop.snapshot()[4], "invalid scan")
+                else:
+                    self.assertIn("expired", loop.snapshot()[6])
+                self.assertFalse(brain._navigation_active)
+                self.assertEqual(brain.prepare_scan.call_count, int(slow_scan or fail_scan))
                 brain.commit_scan_and_decide.assert_not_called()
                 brain._maybe_start_async_ocr.assert_not_called()
                 self.assertFalse(backend.events)

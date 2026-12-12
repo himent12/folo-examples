@@ -186,6 +186,12 @@ class FastControlLoop:
                 self._eof,
             )
 
+    def _suspend_input(self) -> None:
+        """Release held controls and invalidate navigation evidence on any interruption."""
+        self._controller.release_all()
+        if self._macro is not None:
+            self._macro.set_navigation_active(False)
+
     def _capture_wait_locked(self, note: str) -> None:
         """Show a capture interruption instead of a frozen recommendation and frame rate."""
         self._frame = self._src_frame = self._imag = self._tel = None
@@ -293,9 +299,7 @@ class FastControlLoop:
                     if self._async is not None and model_context is not None:
                         self._async.request_reset()
                         model_context = None
-                    if self._macro is not None:
-                        self._macro.set_navigation_active(False)
-                    self._controller.release_all()
+                    self._suspend_input()
                     if isinstance(src, VideoFrameSource) and not src.loop:
                         with self._lock:
                             self._eof = True
@@ -386,7 +390,7 @@ class FastControlLoop:
                         if not stale and live and not 0 <= time.perf_counter() - oldest < MAX_INPUT_AGE_S:
                             # Discard slow inference or pixel scans before they can spend a
                             # dodge, consume an interaction attempt or advance a quest.
-                            self._controller.release_all()
+                            self._suspend_input()
                             self._capture_wait_locked("Frame expired during processing · inputs released")
                         elif not stale:
                             if self._macro is not None:
@@ -407,7 +411,7 @@ class FastControlLoop:
                     if progress_to_save is not None and self._macro is not None:
                         self._macro.persist_progress(*progress_to_save)
                 except Exception as exc:  # noqa: BLE001 - Release keys even if a model or controller plugin fails.
-                    self._controller.release_all()
+                    self._suspend_input()
                     with self._lock:
                         stale = (job_gen != self._reset_gen) or self._reset_req or self._stop
                         if not stale:
