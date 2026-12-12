@@ -394,7 +394,7 @@ class FastControlLoop:
                                     pending_scan,
                                     tel,
                                     obs_flow_speed=flow,
-                                    flask_status=self._controller.flask_status,
+                                    tap_status=self._controller.tap_status,
                                 )
                             self._frame = fr
                             self._tel = tel

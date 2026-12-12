@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 from live_poe2_checkpoint import CheckpointRetreat
-from live_poe2_control import ControllerConfig, FlaskStatus
+from live_poe2_control import ControllerConfig, TapStatus
 from live_poe2_miller import flank
 from live_poe2_path import MapRoute, clearance_in
 from live_poe2_steps import _finite
@@ -28,19 +28,20 @@ class FlaskPlan:
     confirmed_at: float = -math.inf
     simulated_at: float = -math.inf
 
-    def reset(self) -> None:
-        """Forget the previous life threshold without replaying a confirmed dose after a pause."""
+    def reset(self, now: float) -> None:
+        """A pause can precede acknowledgement. Discard every pre-pause life sample."""
+        self.confirmed_at = now
         self.last_hp = 1.0
         self.simulated_at = -math.inf
 
-    def request(self, hp: float, scene: Encounter | None, now: float, status: FlaskStatus | None) -> bool:
+    def request(self, hp: float, scene: Encounter | None, now: float, status: TapStatus | None) -> bool:
         """Use the dispatcher's actual cooldown in live play and simulate it in offline replays."""
         if status is None:
             ready = now - self.simulated_at >= ControllerConfig.flask_cooldown_s
         else:
-            ready = status.ready
-            if status.last_press and status.last_press[0] > self.confirmed_at:
-                self.confirmed_at, self.last_hp = status.last_press
+            ready = status.flask_ready
+            if status.last_flask and status.last_flask[0] > self.confirmed_at:
+                self.confirmed_at, self.last_hp = status.last_flask
         if hp >= 0.80:
             self.last_hp = 1.0
         fill = scene.flask if scene else None
@@ -213,7 +214,7 @@ class Survival:
         self._roll_due = math.inf
         self._boss_dodge = False
         self._leaving_pack = False
-        self._prompt_handled = False
+        self._prompt_since: float | None = None
         self._warning_origin: Vec | None = None
         self._retreat = CheckpointRetreat()
 
@@ -230,8 +231,12 @@ class Survival:
         heading: Vec,
         *,
         roll_vote: bool = False,
+        tap_status: TapStatus | None = None,
     ) -> Withdrawal | None:
         """Never use a stale threat or an unknown flask as proof of exhaustion."""
+        if tap_status is not None:
+            # Only a confirmed key-down consumes the roll in live play.
+            self._last_roll = tap_status.last_dodge
         hit = self._hp is not None and self._hp - hp >= 0.075
         self._hp = hp
         if hit:
@@ -257,16 +262,18 @@ class Survival:
         depleted = scene.flask is not None and self._empty_since is not None and now - self._empty_since >= 1.15
         critical = 0 < hp < (0.55 if depleted else 0.40)
         if not scene.dodge_prompt:
-            self._prompt_handled = False
-        elif scene.boss_active and not self._prompt_handled and 0 <= now - scene.time < 0.19:
+            self._prompt_since = None
+        elif scene.boss_active and 0 <= now - scene.time < 0.19:
+            if self._prompt_since is None:
+                self._prompt_since = now
             # The tutorial freezes the arena with the Miller overlapping
             # the Monk. A bearing derived from the two bodies is unreliable.
             # Choose the widest open side and issue only one roll per prompt.
             free = max(route.clearance)
-            if free >= 4 and now - self._last_roll > 0.7:
+            if free >= 4 and self._last_roll < self._prompt_since and now - self._last_roll > 0.7:
                 i = route.clearance.index(free)
                 self._sidestep = (math.cos(i * math.pi / 4), math.sin(i * math.pi / 4))
-                self._prompt_handled = self._boss_dodge = True
+                self._boss_dodge = True
                 self._warning_origin = None
                 self._roll_due = math.inf
                 self._last_flash = self._last_roll = now
@@ -308,7 +315,7 @@ class Survival:
                         self._sidestep = side
                 if clearance_in(route, self._sidestep) >= 3:
                     roll = self._roll_due <= now <= self._roll_due + 0.25 and now - self._last_roll >= 1.20
-                    if roll:
+                    if roll and tap_status is None:
                         self._last_roll = now
                         self._roll_due = math.inf
                     return Withdrawal(self._sidestep, roll, boss=True)

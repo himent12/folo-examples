@@ -44,8 +44,9 @@ spent in inference. With the default 150 ms budget, a result arriving after 140 
 has only 10 ms left. Held inputs, glides and cached targets share that deadline.
 Moving a target with camera motion does not refresh its timestamp. A late scan is
 discarded before the controller commits an interaction or advances the quest.
-The flask cooldown starts when the input backend accepts a press. A failed press
-can be retried on the next fresh reading.
+Flask and dodge cooldowns start when the input backend accepts a press. A failed
+tutorial roll can retry while the prompt is visible. Pausing clears old life
+readings while preserving the cooldown of a successful flask press.
 
 ## What to look for
 

@@ -84,7 +84,7 @@ class SurvivalTests(unittest.TestCase):
             clock.t = 100.0 + elapsed
             pending = brain.prepare_scan(bottles(41))
             tel, _ = brain.commit_scan_and_decide(
-                pending, _make_tel(hp_pct=hp), flask_status=controller.flask_status
+                pending, _make_tel(hp_pct=hp), tap_status=controller.tap_status
             )
             controller.apply(tel)
             return tel["control"]["buttons"]["life_flask"]
@@ -113,23 +113,28 @@ class SurvivalTests(unittest.TestCase):
             tel, _ = brain.commit_scan_and_decide(
                 brain.prepare_scan(bottles(41)),
                 dict(_make_tel(hp_pct=hp), captured_at=stamp),
-                flask_status=controller.flask_status,
+                tap_status=controller.tap_status,
             )
             controller.apply(tel)
             return tel["control"]["buttons"]["life_flask"]
 
         self.assertTrue(tick(0.14))
+        brain.reset_runtime()  # Pause before the next tick can acknowledge this dose.
+        controller.release_all()
+        self.assertIsNone(controller.tap_status.last_flask)
+        self.assertFalse(controller.tap_status.flask_ready)
+        self.assertTrue(tick(0.50, 1.0))
         self.assertFalse(tick(0.90))
         brain.set_navigation_active(False)
         brain.set_navigation_active(True)
         self.assertFalse(tick(0.50))  # Physical cooldown remains in force.
         self.assertTrue(tick(0.50, 0.7))
-        self.assertIsNotNone(controller.flask_status.last_press)
+        self.assertIsNotNone(controller.tap_status.last_flask)
         controller.set_armed(False)
         controller.set_armed(True)
-        self.assertIsNone(controller.flask_status.last_press)
-        self.assertFalse(controller.flask_status.ready)
-        self.assertEqual(backend.events.count(("key", ("1", True))), 2)
+        self.assertIsNone(controller.tap_status.last_flask)
+        self.assertFalse(controller.tap_status.flask_ready)
+        self.assertEqual(backend.events.count(("key", ("1", True))), 3)
 
     def test_failed_press_does_not_consume_dose_or_cooldown(self):
         from live_poe2_control import ControllerConfig, DesktopController
@@ -156,18 +161,18 @@ class SurvivalTests(unittest.TestCase):
             tel, _ = brain.commit_scan_and_decide(
                 brain.prepare_scan(bottles(41)),
                 dict(_make_tel(hp_pct=0.60), captured_at=stamp),
-                flask_status=controller.flask_status,
+                tap_status=controller.tap_status,
             )
             controller.apply(tel)
             return tel["control"]["buttons"]["life_flask"]
 
         self.assertTrue(drink())
         self.assertTrue(backend.rejected)
-        self.assertTrue(controller.flask_status.ready)
-        self.assertIsNone(controller.flask_status.last_press)
+        self.assertTrue(controller.tap_status.flask_ready)
+        self.assertIsNone(controller.tap_status.last_flask)
         self.assertTrue(drink())
-        self.assertFalse(controller.flask_status.ready)
-        self.assertEqual(controller.flask_status.last_press, (clock(), 0.60))
+        self.assertFalse(controller.tap_status.flask_ready)
+        self.assertEqual(controller.tap_status.last_flask, (clock(), 0.60))
         self.assertFalse(drink())
         clock.advance(1.0)
         self.assertFalse(drink())

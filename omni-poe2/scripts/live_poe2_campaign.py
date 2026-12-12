@@ -29,7 +29,7 @@ from live_poe2_labels import PlateApproach
 from live_poe2_path import MapRoute, plan_route
 from live_poe2_trail import MapTrail
 from live_poe2_quest import QuestObserver, QuestScan, QuestState, scan_quest_frame, scan_stop_cue
-from live_poe2_control import FlaskStatus
+from live_poe2_control import TapStatus
 from live_poe2_survival import FlaskPlan, Survival, has_active_threat, pack_roll_requested
 from live_poe2_steps import (
     DEFAULT_STATE_PATH,
@@ -174,7 +174,7 @@ class CampaignMacroBrain:
         self._plates = PlateApproach()
         self._quest = None
         self._encounter = None
-        self._flask.reset()
+        self._flask.reset(float(self._clock()))
         self._click_until = -1e9
         self._click_kind = ""
         self._reset_navigation()
@@ -201,7 +201,7 @@ class CampaignMacroBrain:
                 self._thunder.cancel()
                 self._encounter = None
                 self._survival = Survival()
-                self._flask.reset()
+                self._flask.reset(float(self._clock()))
                 self._plates.reset()
                 self._scan_gen += 1
                 if not self._nav.blocked or disarmed:
@@ -514,6 +514,7 @@ class CampaignMacroBrain:
                 self._thunder.cancel()
                 self._travel_sample = None
                 self._survival = Survival()
+                self._flask.reset(float(self._clock()))
                 if not town_reading:
                     # Invalidate background work from before the menu, transition or death.
                     self._scan_gen += 1
@@ -550,7 +551,7 @@ class CampaignMacroBrain:
         tel: dict[str, Any] | None,
         *,
         obs_flow_speed: float | None = None,
-        flask_status: FlaskStatus | None = None,
+        tap_status: TapStatus | None = None,
     ) -> tuple[dict[str, Any] | None, tuple[int, str, list[str]] | None]:
         """Atomically commit a prepared scan and run the state machine; returns `(tel_out, progress_to_save)`."""
         if not isinstance(tel, dict):
@@ -561,7 +562,7 @@ class CampaignMacroBrain:
             if pending is not None and pending.generation == self._scan_gen:
                 self._timing.commit(pending, tel.get("captured_at"))
             to_save = self._commit_scan_locked(pending)
-            out = self._decide_locked(tel, obs_flow_speed=obs_flow_speed, flask_status=flask_status)
+            out = self._decide_locked(tel, obs_flow_speed=obs_flow_speed, tap_status=tap_status)
             return out, to_save
 
     def decide(
@@ -583,7 +584,7 @@ class CampaignMacroBrain:
         tel: dict[str, Any],
         *,
         obs_flow_speed: float | None = None,
-        flask_status: FlaskStatus | None = None,
+        tap_status: TapStatus | None = None,
     ) -> dict[str, Any]:
         now = float(self._clock())
         self._encounter = self._timing.fresh_target(self._encounter, now)
@@ -622,7 +623,7 @@ class CampaignMacroBrain:
                 out["recommendation_valid"] = True
             if self._starter_monk and step.id == "a1_riverbank" and ctrl_out and not ctrl_out.get("pause_inputs"):
                 hp = _finite(tel.get("hp_pct"), 1.0)
-                if self._navigation_active and self._flask.request(hp, self._encounter, now, flask_status):
+                if self._navigation_active and self._flask.request(hp, self._encounter, now, tap_status):
                     ctrl_out["buttons"]["life_flask"] = True
                 out["callout_banner"] = detail
                 if self._encounter is not None and now - self._encounter.time < 0.25:
@@ -720,7 +721,7 @@ class CampaignMacroBrain:
         if melee and self._encounter is not None and route and self._navigation_active:
             emergency = self._survival.update(
                 now, _finite(tel.get("hp_pct"), 1.0), self._encounter, route, self._nav.heading,
-                roll_vote=pack_roll_requested(tel),
+                roll_vote=pack_roll_requested(tel), tap_status=tap_status,
             )
             if emergency is not None:
                 if emergency.direction is None:

@@ -319,11 +319,12 @@ class ControllerConfig:
 
 
 @dataclass(frozen=True)
-class FlaskStatus:
-    """Cooldown and life at the most recent successful flask key-down."""
+class TapStatus:
+    """Confirmed key-downs and cooldown state for the live campaign."""
 
-    ready: bool
-    last_press: tuple[float, float] | None
+    flask_ready: bool
+    last_flask: tuple[float, float] | None
+    last_dodge: float
 
 
 class DesktopController:
@@ -401,14 +402,14 @@ class DesktopController:
             return not self.enabled or (self.armed and self._status in ("ARMED [F8]", "MACRO PAUSED"))
 
     @property
-    def flask_status(self) -> FlaskStatus | None:
+    def tap_status(self) -> TapStatus | None:
         """Expose the actual tap cooldown to the campaign. Preview runs simulate their own taps."""
         with self._lock:
             if not self.enabled:
                 return None
             last = self._last_trigger.get("life_flask")
             ready = self.armed and (last is None or self._clock() - last >= self.cfg.flask_cooldown_s)
-            return FlaskStatus(ready, self._last_flask)
+            return TapStatus(ready, self._last_flask, self._last_trigger.get("dodge_roll", -math.inf))
 
     def set_armed(self, on: bool) -> None:
         with self._lock:
@@ -427,8 +428,6 @@ class DesktopController:
             if want:
                 self._status = "ARMED [F8]"
             else:
-                # Keep the physical cooldown, but never replay old life readings after re-arming.
-                self._last_flask = None
                 self._status = "DISARMED [F8]" if released else "RELEASE RETRY"
 
     def toggle_armed(self) -> bool:
@@ -521,6 +520,8 @@ class DesktopController:
                         self._held_keys.discard(k)
                 except Exception:
                     all_ok = False
+            # Retain physical cooldowns, but discard the pre-pause life reading.
+            self._last_flask = None
             self._tap_until.clear()
             self._last_sent_cursor = None
             self._glide = None

@@ -107,6 +107,44 @@ class MillerTests(unittest.TestCase):
         frame[467:479, 538:733] = 4
         self.assertFalse(observe(frame, [], 3.0, None, boss_active=True).dodge_prompt)
 
+    def test_failed_tutorial_keypress_retries_until_confirmed(self):
+        from dataclasses import replace
+
+        from live_poe2_control import ControllerConfig, DesktopController
+        from live_poe2_navigation import make_nav_control
+        from test_live_poe2_campaign import _FakeClock, _make_tel
+        from test_live_poe2_control_and_build import DummyInputBackend
+
+        class RejectSpaceOnce(DummyInputBackend):
+            attempts = 0
+
+            def key_event(self, key, down):
+                if key == "space" and down:
+                    self.attempts += 1
+                    if self.attempts == 1:
+                        return False
+                return super().key_event(key, down)
+
+        backend, clock, guard = RejectSpaceOnce(), _FakeClock(), Survival()
+        controller = DesktopController(ControllerConfig(enable_control=True), backend=backend, clock=clock)
+        self.addCleanup(controller.close)
+        controller.set_armed(True)
+        route = MapRoute((1, 0), None, np.zeros((1, 1)), (), None, (3, 2, 7, 15, 4, 1, 0, 1))
+        scene = replace(observe(beach(), [], clock(), None, boss_active=True), dodge_prompt=True)
+        for attempt in range(2):
+            now = clock.advance(0.03)
+            step = guard.update(now, 0.73, scene, route, (1, 0), tap_status=controller.tap_status)
+            self.assertTrue(step.boss and step.roll)
+            dx, dy = step.direction
+            ctrl = make_nav_control(dx=dx, dy=dy, cursor_mode="nav_unstuck", dodge=step.roll)
+            controller.apply(_make_tel(control=ctrl))
+            self.assertEqual(backend.attempts, attempt + 1)
+        self.assertEqual(controller.tap_status.last_dodge, clock())
+        now = clock.advance(1.5)
+        scene = replace(scene, time=now)
+        self.assertIsNone(guard.update(now, 0.73, scene, route, (1, 0), tap_status=controller.tap_status))
+        self.assertEqual(backend.events.count(("key", ("space", True))), 1)
+
     def test_warnings_cross_the_attack_and_respect_walls_and_cooldown(self):
         guard = Survival()
 
