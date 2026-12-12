@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import numpy as np
@@ -191,49 +191,59 @@ class FastControlLoop:
                 self._eof,
             )
 
-    def _prepare_observation(
+    @contextlib.contextmanager
+    def _observation(
         self,
         frame: np.ndarray,
         tel: dict[str, Any] | None,
         captured_at: float,
         screen_active: bool,
-    ) -> tuple[dict[str, Any] | None, PreparedScan | None, float]:
-        """Time pixel evidence separately when an older inference expires mid-scan."""
-        oldest = min(captured_at, (tel or {}).get("captured_at", captured_at))
+        generation: int,
+    ) -> Iterator[tuple[dict[str, Any] | None, PreparedScan | None, float] | None]:
+        """Scan outside the lock, then validate age and generation under the commit lock."""
         macro = self._macro
-        if macro is None or not isinstance(tel, dict):
-            return tel, None, oldest
         enabled = self._controller.enabled
         live = enabled or self._async is not None
-        if live and not 0 <= time.perf_counter() - captured_at < MAX_INPUT_AGE_S:
-            return tel, None, oldest
-        macro.set_navigation_active(
-            self._controller.navigation_active, disarmed=enabled and not self._controller.armed
-        )
-        frame_time = captured_at if enabled else None
-        if not live or 0 <= time.perf_counter() - oldest < MAX_INPUT_AGE_S:
-            boxes = tel.get("cur_boxes")
-            pending = macro.prepare_scan(
-                frame,
-                det_boxes=boxes if isinstance(boxes, list) else None,
-                async_ocr=True,
-                frame_time=frame_time,
-                enemy_proposals=tel.get("enemy_proposals"),
-            )
-            if not live or oldest == captured_at or time.perf_counter() - oldest < MAX_INPUT_AGE_S:
-                return dict(tel, captured_at=oldest) if enabled else tel, pending, oldest
-        if (
-            not screen_active
-            or oldest >= captured_at
-            or not 0 <= time.perf_counter() - captured_at < MAX_INPUT_AGE_S
-        ):
-            return tel, None, oldest
-        # A slow worker cannot break consecutive loading/town observations. Discard
-        # the entire model-assisted scan and rebuild from the current pixels alone.
-        pixels = _screen_only(tel, tel["model_hz"])
-        if enabled:
-            pixels["captured_at"] = captured_at
-        return pixels, macro.prepare_scan(frame, async_ocr=True, frame_time=frame_time), captured_at
+        oldest = min(captured_at, (tel or {}).get("captured_at", captured_at))
+        while True:
+            pending = None
+            if (
+                macro is not None
+                and isinstance(tel, dict)
+                and (not live or 0 <= time.perf_counter() - oldest < MAX_INPUT_AGE_S)
+            ):
+                macro.set_navigation_active(
+                    self._controller.navigation_active, disarmed=enabled and not self._controller.armed
+                )
+                boxes = tel.get("cur_boxes")
+                pending = macro.prepare_scan(
+                    frame,
+                    det_boxes=boxes if isinstance(boxes, list) else None,
+                    async_ocr=True,
+                    frame_time=captured_at if enabled else None,
+                    enemy_proposals=tel.get("enemy_proposals"),
+                )
+            with self._lock:
+                if generation != self._reset_gen or self._reset_req or self._stop or self._paused:
+                    yield None
+                    return
+                now = time.perf_counter()
+                if not live or 0 <= now - oldest < MAX_INPUT_AGE_S:
+                    if enabled and tel is not None:
+                        tel = dict(tel, captured_at=oldest)
+                    yield tel, pending, oldest
+                    return
+                if not (
+                    screen_active and tel and oldest < captured_at and 0 <= now - captured_at < MAX_INPUT_AGE_S
+                ):
+                    self._suspend_input()
+                    self._capture_wait_locked("Frame expired during processing · inputs released")
+                    yield None
+                    return
+            # Retry once without model boxes, proposals or commands. This also covers
+            # an inference expiring while a fresh scan waits for the commit lock.
+            tel = _screen_only(tel, tel["model_hz"])
+            oldest = captured_at
 
     def _suspend_input(self) -> None:
         """Release held controls and invalidate navigation evidence on any interruption."""
@@ -414,22 +424,15 @@ class FastControlLoop:
                         tel, imag = _fresh_model(self._async, fr, infer_kw, captured_at, active)
                     else:
                         tel, imag = self._client.infer(fr, **infer_kw)
-                    live = self._controller.enabled or self._async is not None
-                    tel, pending_scan, oldest = self._prepare_observation(fr_rgb, tel, captured_at, active)
-                    if tel and tel.get("screen_only"):
-                        imag = None
                     dt = max(1e-4, t_loop - prev_loop) if prev_loop else 0.0
                     prev_loop = t_loop
                     ema_dt = dt if ema_dt <= 0.0 else (0.80 * ema_dt + 0.20 * dt)
                     progress_to_save: tuple[int, str, list[str]] | None = None
-                    with self._lock:
-                        stale = (job_gen != self._reset_gen) or self._reset_req or self._stop or self._paused
-                        if not stale and live and not 0 <= time.perf_counter() - oldest < MAX_INPUT_AGE_S:
-                            # Discard slow inference or pixel scans before they can spend a
-                            # dodge, consume an interaction attempt or advance a quest.
-                            self._suspend_input()
-                            self._capture_wait_locked("Frame expired during processing · inputs released")
-                        elif not stale:
+                    with self._observation(fr_rgb, tel, captured_at, active, job_gen) as observation:
+                        if observation is not None:
+                            tel, pending_scan, oldest = observation
+                            if tel and tel.get("screen_only"):
+                                imag = None
                             if self._macro is not None:
                                 tel, progress_to_save = self._macro.commit_scan_and_decide(
                                     pending_scan,

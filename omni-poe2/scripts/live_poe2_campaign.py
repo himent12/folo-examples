@@ -120,6 +120,7 @@ class CampaignMacroBrain:
         self._plates = PlateApproach()
         self._quest: QuestState | None = None
         self._starter_monk = starter_monk
+        self._town_seen = False
         self._guide = guide
         self._encounter: Encounter | None = None
         self._thunder = Thunder()
@@ -189,6 +190,9 @@ class CampaignMacroBrain:
         self._active_loot_key = None
         self._loot_blacklist.clear()
 
+    def _town_stop(self) -> bool:
+        return self._starter_monk and (self._town_seen or self._steps[self._idx].id == "a1_town")
+
     def _reset_navigation(self) -> None:
         step = self._steps[self._idx]
         self._nav = RouteNavigator(step.explore_bias, step.id == "a1_riverbank")
@@ -252,6 +256,7 @@ class CampaignMacroBrain:
                 self._idx += 1
             self._furthest_idx = self._idx
             nxt = self._steps[self._idx]
+            self._town_seen = False  # Only an explicit step advance releases the starter stop.
             self._clear_transient_state_locked()
             snap = self._next_save_snapshot_locked(nxt.id)
         if persist:
@@ -448,14 +453,9 @@ class CampaignMacroBrain:
             self.persist_progress(*to_save)
 
     def _apply_ocr_text_locked(self, ocr_text: str | None) -> tuple[int, str, list[str]] | None:
-        if not ocr_text:
-            self._ocr_cand_id = None
-            self._ocr_cand_hits = 0
-            return None
         cur_step = self._steps[self._idx]
         matched = match_step_by_zone_text(self._steps, ocr_text)
-        # The starter route has one OCR destination. A clipped town header must
-        # never skip it or release the pause after its quest observer resets.
+        # A clipped town header must never advance to the next combat area.
         if self._starter_monk and cur_step.id in ("a1_riverbank", "a1_town"):
             if cur_step.id == "a1_town" or not (self._quest and self._quest.stop_cue == "town"):
                 matched = None
@@ -476,10 +476,9 @@ class CampaignMacroBrain:
                     self._idx = m_idx
                     if advancing_high_water:
                         self._furthest_idx = m_idx
-                    nxt = self._steps[self._idx]
                     self._clear_transient_state_locked(clear_scan=False)
                     if advancing_high_water:
-                        return self._next_save_snapshot_locked(nxt.id)
+                        return self._next_save_snapshot_locked(matched.id)
         else:
             self._ocr_cand_id = None
             self._ocr_cand_hits = 0
@@ -507,6 +506,7 @@ class CampaignMacroBrain:
                 self._quest = None
             elif pending.quest is not None:
                 self._quest = self._quest_observer.update(pending.quest, timestamp_s=pending.time)
+                self._town_seen |= self._quest.stop_cue == "town"
                 if self._quest.stop_cue in ("loading", "confirm_area", "town"):
                     # Invalidate last area geometry and any click before processing the new HUD.
                     # The town stop is virtual. Keep reading an unobstructed, confirmed
@@ -561,7 +561,7 @@ class CampaignMacroBrain:
         if not isinstance(tel, dict):
             return tel, None
         with self._lock:
-            if not self._enabled:
+            if not self._enabled and not self._town_stop():
                 return tel, None
             if pending is not None and pending.generation == self._scan_gen:
                 self._timing.commit(pending, tel.get("captured_at"))
@@ -579,7 +579,7 @@ class CampaignMacroBrain:
         if not isinstance(tel, dict):
             return tel
         with self._lock:
-            if not self._enabled:
+            if not self._enabled and not self._town_stop():
                 return tel
             return self._decide_locked(tel, obs_flow_speed=obs_flow_speed)
 
@@ -663,10 +663,13 @@ class CampaignMacroBrain:
             )
             return _attach(ctrl, "BLOCKED", "No progress · reposition and reset with Space in HUD", force_valid=True)
 
+        if self._town_stop():
+            ctrl = make_nav_control(dx=0.0, dy=0.0, cursor_mode="center_guard", pause_inputs=True, hero_xy=hero_xy)
+            return _attach(ctrl, "TOWN", "Town reached · inputs paused until manual advance")
         if self._nav.blocked:
             return _blocked()
 
-        # 1. Highest priority: Death screen -> release any held combat keys on tick 1, then click Resurrect cleanly.
+        # Release held combat keys before attempting to respawn.
         if scan.death_screen:
             self._was_approaching_click = False
             if not self._respawn_primed:
@@ -685,8 +688,7 @@ class CampaignMacroBrain:
         self._respawn_primed = False
 
         # 2. Safety guard: Pause ALL inputs (and leave OS mouse free) when menu or NPC dialog is open.
-        arrived = self._starter_monk and step.id == "a1_town"
-        if scan.menu_open or scan.dialog_open or arrived or (self._quest and self._quest.stop_cue == "town"):
+        if scan.menu_open or scan.dialog_open:
             self._click_until = -1e9
             self._click_kind = ""
             self._was_approaching_click = False
@@ -694,13 +696,8 @@ class CampaignMacroBrain:
             ctrl = make_nav_control(
                 dx=0.0, dy=0.0, cursor_mode="center_guard", aim_xy=hero_xy, click_lmb=False, pause_inputs=True, hero_xy=hero_xy,
             )
-            if arrived:
-                return _attach(ctrl, "TOWN", "Clearfell Encampment · inputs paused", moving=False)
             if self._quest:
                 cue = self._quest.stop_cue
-                if cue == "town":
-                    label = "Clearfell Encampment" if self._quest.stage == "riverbank_completed" else "Town"
-                    return _attach(ctrl, "TOWN", f"{label} · inputs paused", moving=False)
                 if cue in ("loading", "confirm_area"):
                     note = "Loading area" if cue == "loading" else "Confirming area"
                     return _attach(ctrl, "TRANSITION", note + " · inputs paused", moving=False)

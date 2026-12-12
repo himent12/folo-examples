@@ -391,6 +391,25 @@ class AreaTransitionTests(unittest.TestCase):
         self.assertEqual(out["macro"]["state"], "TOWN")
         self.assertEqual(out["macro"]["quest_stage"], "town_arrived")
 
+        # No OCR. Loading another area, losing capture and resetting transient
+        # state must not let either the macro or a raw model command resume.
+        for frame in [_make_loading_frame()] * 3 + [beach()] * 4:
+            clock.advance(0.15)
+            out = brain.apply(frame, _make_tel())
+            self.assertTrue(out["control"]["pause_inputs"])
+            self.assertEqual(out["macro"]["state"], "TOWN")
+        brain.set_navigation_active(False, interrupted=True)
+        brain.reset_runtime()
+        for enabled in (False, True):
+            brain.set_enabled(enabled)
+            out = brain.commit_scan_and_decide(None, _make_tel())[0]
+            self.assertTrue(out["control"]["pause_inputs"])
+            self.assertFalse(any(out["control"]["buttons"].values()))
+        self.assertEqual(brain.advance_step(persist=False).id, "a1_town")
+        self.assertTrue(brain.decide(_make_tel())["control"]["pause_inputs"])
+        self.assertEqual(brain.advance_step(persist=False).id, "a1_clearfell")
+        self.assertNotEqual(brain.decide(_make_tel())["macro"]["state"], "TOWN")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -72,8 +72,9 @@ The HUD can read the area in a confirmed town while input stays paused. A loadin
 screen, death or interrupted confirmation clears pending readings. Keep the area
 text visible. A capture interruption clears pending votes. If a model result expires
 during the scan, the controller can still read the current pixels after discarding
-the old predictions. The starter route stops in town. Use the manual step control
-to proceed beyond it.
+the old predictions. Confirmed town arrival pauses the starter route even with
+OCR off. This stop survives loading, capture interruptions, Space and toggling
+the macro. Use the HUD's manual step control (N) to advance beyond the town step.
 
 ## Return along a route
 
