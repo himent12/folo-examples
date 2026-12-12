@@ -13,6 +13,10 @@ import numpy as np
 from live_poe2_capture import cv2
 
 Vec = tuple[float, float]
+# (minimum, preferred, maximum) seconds. Keep the usual fast-scan samples,
+# but allow two different baselines on a 4 Hz stream with some jitter.
+_NEAR = (0.06, 0.14, 0.30)
+_OLDER = (0.20, 0.28, 0.60)
 _SHIFTS: tuple[Vec, ...] = ((0.0, 0.0), (-0.5, 0.0), (0.5, 0.0), (0.0, -0.5), (0.0, 0.5))
 _RX_IN, _RY_IN, _RX_OUT, _RY_OUT = 7, 10, 15, 17
 _SL_IN = (slice(_RY_OUT - _RY_IN, _RY_OUT + _RY_IN), slice(_RX_OUT - _RX_IN, _RX_OUT + _RX_IN))
@@ -119,7 +123,9 @@ class SceneHistory:
         """Move prior evidence by the already measured camera translation."""
         h, w = gray.shape
         dx, dy = shift
-        frames = tuple((t, g, x + dx * w, y + dy * h) for t, g, x, y in self.frames[-9:] if 0 < now - t <= 0.48)
+        frames = tuple(
+            (t, g, x + dx * w, y + dy * h) for t, g, x, y in self.frames[-9:] if 0 < now - t <= _OLDER[2]
+        )
         kills = [
             ((x + dx, y + dy), t)
             for (x, y), t in self.kills
@@ -152,6 +158,16 @@ class SceneHistory:
     def inspected(self, xy: Vec) -> SceneHistory:
         """Remember a rigid patch on this scan. Only distinct scans can confirm it."""
         return replace(self, still=self.still[-15:] + ((xy, self.frames[-1][0]),))
+
+    def grave_age(self, xy: Vec, aspect: float, radius: float = 0.095) -> float:
+        """Age of the newest nearby kill in seconds, or infinity at a live or unmarked spot."""
+        if not self.kills or not self.frames or any(_dist(xy, p, aspect) < 0.075 for p, _ in self.live):
+            return math.inf
+        now = self.frames[-1][0]
+        for pos, stamp in reversed(self.kills):
+            if _dist(xy, pos, aspect) < radius:
+                return now - stamp
+        return math.inf
 
     def stationary(self, xy: Vec, aspect: float) -> bool:
         """Require two distinct, recent measurements at the same point on the ground."""
@@ -195,8 +211,8 @@ class SceneHistory:
         """
         if len(self.frames) < 3 or any(_dist(xy, p, aspect) < 0.075 for p, _ in self.live):
             return False
-        near = self._lag(0.06, 0.14, 0.24)
-        older = self._lag(0.20, 0.28, 0.48, near)
+        near = self._lag(*_NEAR)
+        older = self._lag(*_OLDER, near)
         if near < 0 or older < 0:
             return False
         gray = self.frames[-1][1]
@@ -242,7 +258,7 @@ class SceneHistory:
             checked.append(xy)
             if any(_dist(xy, p, aspect) < 0.075 for p, _ in self.live):
                 continue
-            index, near = self._baseline(xy, 0.06, 0.14, 0.24)
+            index, near = self._baseline(xy, *_NEAR)
             if near is None:
                 continue
             ncc, _, delta, grad, error = near
@@ -257,7 +273,7 @@ class SceneHistory:
                 continue
             if any(_dist(xy, p, aspect) < 0.065 for p in motion):
                 continue
-            _, older = self._baseline(xy, 0.20, 0.28, 0.48, index)
+            _, older = self._baseline(xy, *_OLDER, index)
             if (
                 older is not None
                 and older[0] >= 0.80
@@ -272,14 +288,13 @@ class SceneHistory:
         """Test a model-only target. Never override a bar, outline, or recent live cue."""
         if not self.frames:
             return False
-        now = self.frames[-1][0]
         if any(_dist(xy, p, aspect) < 0.075 for p, _ in self.live):
             return False
-        grave_age = min((now - t for p, t in self.kills if _dist(xy, p, aspect) < 0.095), default=math.inf)
+        grave_age = self.grave_age(xy, aspect)
         if grave_age < 3.5:
             return True
 
-        index, near = self._baseline(xy, 0.06, 0.14, 0.24)
+        index, near = self._baseline(xy, *_NEAR)
         if near is None:
             return False
         ncc, _, delta, grad, error = near
@@ -288,7 +303,7 @@ class SceneHistory:
         if ncc < 0.74 or grad < 0.70 or error > 1.4 or delta > 0.06:
             return False
         # Requiring two baselines lets a living but briefly still enemy move.
-        _, older = self._baseline(xy, 0.20, 0.28, 0.48, index)
+        _, older = self._baseline(xy, *_OLDER, index)
         if older is None:
             if inspected and ncc >= 0.92 and grad >= 0.90 and error <= 0.9 and delta <= 0.03:
                 return True

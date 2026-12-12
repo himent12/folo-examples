@@ -197,6 +197,215 @@ class RigidityTests(unittest.TestCase):
         self.assertFalse(h.rigid(self.pos, self.aspect, stale=False))
         self.assertTrue(h.rigid((0.42, 0.36), self.aspect, stale=False))
 
+    def test_slow_scans_still_need_two_distinct_snapshots(self):
+        h = SceneHistory().step(self.gray, 0, (0, 0), self.aspect, None, ())
+        h = h.step(self.gray, 0.26, (0, 0), self.aspect, None, ())
+        self.assertFalse(h.rigid(self.pos, self.aspect, stale=False))
+        current = h.step(self.gray, 0.54, (0, 0), self.aspect, None, ())
+        self.assertTrue(current.rigid(self.pos, self.aspect, stale=False))
+        self.assertFalse(
+            h.step(self.gray, 0.66, (0, 0), self.aspect, None, ()).rigid(self.pos, self.aspect, stale=False)
+        )
+
+    def test_earlier_kill_in_pack_does_not_trigger_pursuit(self):
+        from unittest.mock import patch
+
+        from live_poe2_encounter import observe
+
+        frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 2, 0), 2, 1)
+        rgb = np.repeat(frame[:, :, None], 3, axis=2)
+        first, second = (0.605, 0.45), (0.405, 0.45)
+        box = {"class_id": 1, "cx": 0.595, "cy": 0.45, "score": 0.96}
+        prior = observe(rgb, [], 0.14, None)
+        history = replace(prior.history, kills=((first, 0.0), (second, 0.14)))
+        prior = replace(prior, history=history, fallen=second, last_kill=0.14)
+        with patch("live_poe2_encounter._motion", return_value=((-0.01, 0), ())):
+            e = observe(rgb, [box], 0.28, prior)
+            self.assertIsNone(e.target)
+            self.assertFalse(e.pack)
+            # A recent live cue beside the older body allows reacquisition.
+            live = replace(prior, history=replace(history, live=((first, 0.14),)))
+            e = observe(rgb, [box], 0.28, live)
+            self.assertEqual(e.target.source, "FOLO")
+            self.assertTrue(e.pack)
+
+    def test_post_kill_rigid_detection_outside_reach_only_gets_a_hover(self):
+        from live_poe2_encounter import observe
+
+        frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 2, 0), 2, 1)
+        rgb = np.repeat(frame[:, :, None], 3, axis=2)
+        box = {"class_id": 1, "cx": 0.595, "cy": 0.45, "score": 0.96}
+        prior = observe(rgb, [], 0.0, None)
+        prior = observe(rgb, [], 0.26, prior)
+        old = observe(rgb, [box], 0.52, prior)
+        self.assertEqual(old.target.source, "FOLO")
+        self.assertIsNotNone(melee_command(old, old.time, (0.5, 0.45), None))
+        # This patch lies outside the exact kill radius but inside the pack.
+        history = replace(prior.history, kills=(((0.67, 0.45), -3.0),))
+        duplicate = dict(box, cx=0.60)
+        e = observe(rgb, [box, duplicate], 0.52, replace(prior, history=history))
+        self.assertEqual(e.target.source, "FOLO proposal")
+        self.assertFalse(e.pack)
+        self.assertIsNone(melee_command(e, e.time, (0.5, 0.45), None))
+
+    def test_locked_corpse_cannot_hide_or_join_a_live_target(self):
+        from unittest.mock import patch
+
+        from live_poe2_encounter import observe
+        from live_poe2_thunder import pack_in_cone
+
+        frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 2, 0), 2, 1)
+        rgb = np.repeat(frame[:, :, None], 3, axis=2)
+        prior = observe(rgb, [], 0.0, None)
+        prior = observe(rgb, [], 0.26, prior)
+        bar = Target((0.55, 0.40), "health bar", 0.92)
+        # Melee edge, Falling Thunder cone, and a distant pursuit target.
+        for cx in (0.595, 0.618, 0.752):
+            grave = (cx + 0.075, 0.45)
+            history = replace(prior.history, kills=((grave, -3.0),))
+            box = {"class_id": 1, "cx": cx, "cy": 0.45, "score": 0.96}
+            old = Target((cx, 0.45), "FOLO", 0.93)
+            for target in (None, old):
+                with self.subTest(cx=cx, locked=target is not None):
+                    with patch("live_poe2_encounter._red_targets", return_value=([bar], None)):
+                        e = observe(rgb, [box], 0.52, replace(prior, history=history, target=target))
+                    self.assertEqual(e.target, bar)
+                    self.assertEqual(e.pack, (bar,))
+                    self.assertFalse(pack_in_cone(bar, e.pack, (0.5, 0.45), self.aspect))
+
+    def test_far_kill_cannot_freeze_unrelated_enemy_or_prevent_reacquisition(self):
+        from live_poe2_encounter import observe
+
+        frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 2, 0), 2, 1)
+        rgb = np.repeat(frame[:, :, None], 3, axis=2)
+        xy = (0.76, 0.45)
+        box = {"class_id": 1, "cx": xy[0], "cy": xy[1], "score": 0.96}
+        e = observe(rgb, [], 0, None)
+        e = observe(rgb, [], 0.26, e)
+        e = replace(e, last_kill=0.26, history=replace(e.history, kills=(((0.40, 0.45), 0.26),)))
+        for now in (0.52, 0.66):
+            e = observe(rgb, [box], now, e)
+            self.assertEqual(e.target.source, "FOLO")
+            self.assertFalse(e.history.stationary(xy, self.aspect))
+        # A mark acquired at the edge of pursuit can be overturned by motion
+        # at the same spot before the player steps closer.
+        still = ((xy, 0.52), (xy, 0.66))
+        e = replace(e, history=replace(e.history, still=still))
+        moved = rgb.copy()
+        moved[132:190, 462:511] = 220 - moved[132:190, 462:511]
+        awake = observe(moved, [box], 0.79, e)
+        self.assertFalse(awake.history.stationary(xy, self.aspect))
+        self.assertEqual(awake.target.source, "FOLO")
+
+    def test_boss_size_alone_cannot_revive_the_latest_kill(self):
+        from unittest.mock import patch
+
+        from live_poe2_encounter import observe
+
+        frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 2, 0), 2, 1)
+        rgb = np.repeat(frame[:, :, None], 3, axis=2)
+        box = {"class_id": 1, "cx": 0.59, "cy": 0.45, "score": 0.96, "h": 0.23, "w": 0.13}
+        prior = observe(rgb, [box], 0.0, None, boss_active=True)
+        self.assertIsNotNone(prior.target)
+        with patch("live_poe2_encounter._experience", return_value=0.45):
+            dead = observe(rgb, [box], 0.14, replace(prior, experience=0.42), boss_active=True)
+            self.assertIsNone(dead.target)
+            self.assertIsNone(dead.miller_xy)
+            self.assertFalse(dead.pack)
+            self.assertIsNone(melee_command(dead, dead.time, (0.5, 0.45), None))
+            # A real bar can immediately reclaim this spot.
+            bar = Target((0.59, 0.45), "health bar", 0.92)
+            with patch("live_poe2_encounter._red_targets", return_value=([bar], None)):
+                live = observe(rgb, [box], 0.28, dead, boss_active=True)
+                self.assertEqual(live.target, bar)
+                self.assertTrue(live.on_miller(bar))
+
+    def test_still_minion_is_rejected_during_boss_fight(self):
+        from live_poe2_encounter import observe
+
+        frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 2, 0), 2, 1)
+        rgb = np.repeat(frame[:, :, None], 3, axis=2)
+        box = {"class_id": 1, "cx": 0.79, "cy": 0.45, "score": 0.96, "h": 0.12, "w": 0.06}
+        prior = observe(rgb, [], 0, None, boss_active=True)
+        prior = observe(rgb, [], 0.26, prior, boss_active=True)
+        history = replace(prior.history, kills=(((0.79, 0.45), -3.0),))
+        e = observe(rgb, [box], 0.52, replace(prior, history=history), boss_active=True)
+        self.assertFalse(e.pack)
+        self.assertIsNone(melee_command(e, e.time, (0.5, 0.45), None))
+
+    def test_boss_size_cannot_revive_an_earlier_minion(self):
+        from live_poe2_encounter import observe
+
+        frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 2, 0), 2, 1)
+        rgb = np.repeat(frame[:, :, None], 3, axis=2)
+        prior = observe(rgb, [], 1.0, None, boss_active=True)
+        history = replace(prior.history, kills=(((0.58, 0.45), 0.0), ((0.42, 0.45), 1.0)))
+        prior = replace(prior, history=history, fallen=(0.42, 0.45), last_kill=1.0)
+        corpse = {"class_id": 1, "cx": 0.58, "cy": 0.45, "score": 0.96, "h": 0.23, "w": 0.13}
+        e = observe(rgb, [corpse], 1.14, prior, boss_active=True)
+        self.assertIsNone(e.miller_xy)
+        self.assertFalse(e.pack)
+        self.assertIsNone(melee_command(e, e.time, (0.5, 0.45), None))
+
+    def test_large_static_box_cannot_start_a_swing_or_hide_a_second_boss_box(self):
+        from live_poe2_encounter import observe
+
+        frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 2, 0), 2, 1)
+        rgb = np.repeat(frame[:, :, None], 3, axis=2)
+        corpse = {"class_id": 1, "cx": 0.58, "cy": 0.45, "score": 0.98, "h": 0.23, "w": 0.13}
+        boss = dict(corpse, cx=0.42, cy=0.38, score=0.87)
+        prior = observe(rgb, [], 0, None, boss_active=True)
+        prior = observe(rgb, [], 0.14, prior, boss_active=True)
+        alone = observe(rgb, [corpse], 0.28, prior, boss_active=True)
+        self.assertIsNone(melee_command(alone, alone.time, (0.5, 0.45), None))
+        history = replace(prior.history, kills=(((0.66, 0.45), 0.14),))
+        prior = replace(prior, history=history, fallen=(0.66, 0.45), last_kill=0.14)
+        both = observe(rgb, [corpse, boss], 0.28, prior, boss_active=True)
+        self.assertEqual(both.miller_xy, (0.42, 0.38))
+        self.assertFalse(any(t.xy == (0.58, 0.45) for t in both.pack))
+        # Neither of two static shapes proves an enemy is alive.
+        self.assertIsNone(melee_command(both, both.time, (0.5, 0.45), None))
+
+    def test_reject_fallen_before_ranking_boss_candidates(self):
+        from live_poe2_encounter import observe
+
+        frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 2, 0), 2, 1)
+        rgb = np.repeat(frame[:, :, None], 3, axis=2)
+        corpse = {"class_id": 1, "cx": 0.54, "cy": 0.45, "score": 0.98, "h": 0.23, "w": 0.13}
+        # Both are outside actual swing reach, including the narrow band
+        # where the close-range rigidity check still runs.
+        far = dict(corpse, cx=0.625, score=0.90)
+        near = dict(corpse, cx=0.60125, score=0.90)
+        prior = observe(rgb, [], 0, None, boss_active=True)
+        prior = observe(rgb, [], 0.26, prior, boss_active=True)
+        history = replace(prior.history, kills=(((0.54, 0.45), 0.26),))
+        prior = replace(prior, history=history, fallen=(0.54, 0.45), last_kill=0.26)
+        for boss, boxes in ((far, [corpse, far]), (far, [far, corpse]), (near, [near])):
+            e = observe(rgb, boxes, 0.52, prior, boss_active=True)
+            self.assertEqual(e.miller_xy, (boss["cx"], 0.45))
+            self.assertEqual(e.target.xy, e.miller_xy)
+            self.assertEqual(e.pack, (e.target,))
+            self.assertIsNotNone(melee_command(e, e.time, (0.5, 0.45), None))
+
+    def test_miller_can_cross_an_earlier_kill(self):
+        from live_poe2_encounter import observe
+
+        frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 2, 0), 2, 1)
+        rgb = np.repeat(frame[:, :, None], 3, axis=2)
+        box = {"class_id": 1, "cx": 0.625, "cy": 0.45, "score": 0.96, "h": 0.23, "w": 0.13}
+        prior = observe(rgb, [], 1.0, None, boss_active=True)
+        dead = (0.625, 0.45)
+        other = (0.42, 0.45)
+        # A living cue identified the Miller crossing the earlier kill on
+        # the prior scan. The bar can disappear between adjacent scans.
+        history = replace(prior.history, kills=((dead, 0.0), (other, 1.0)), live=((dead, 1.0),))
+        prior = replace(prior, history=history, fallen=other, last_kill=1.0)
+        e = observe(rgb, [box], 1.14, prior, boss_active=True)
+        self.assertEqual(e.miller_xy, dead)
+        self.assertIsNotNone(e.target)
+        self.assertTrue(e.on_miller(e.target))
+        self.assertIsNotNone(melee_command(e, e.time, (0.5, 0.45), None))
+
     def test_rigidity_veto_only_applies_to_model_only_swings(self):
         target = Target(self.pos, "FOLO", 0.92)
         e = Encounter(0, self.gray, (), target, 0, self.aspect, rigid=True)

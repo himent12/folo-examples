@@ -24,6 +24,7 @@ from live_poe2_volley import Windup, scan_windup
 from PIL import Image
 
 Vec = tuple[float, float]
+_MILLER_REACH = 0.175
 
 
 @dataclass(frozen=True)
@@ -681,9 +682,36 @@ def observe(
         if now < hero_glow_until and abs(xy[0] - 0.50) < 0.018 and abs(xy[1] - 0.45) < 0.070:
             continue
         proposals.append((xy, score, distance))
-        if not boss_active and score >= 0.32 and 0.105 <= distance <= 0.42:
+        if (
+            not boss_active
+            and score >= 0.32
+            and 0.105 <= distance <= 0.52
+            and (distance <= 0.42 or history.stationary(xy, aspect))
+        ):
             probes.append((score, distance, xy))
     history = history.inspect_approach(probes, aspect, motion)
+
+    def unoccupied_kill(xy: Vec) -> bool:
+        if fallen and _distance(xy, fallen, aspect) < 0.094:
+            return not any(_distance(xy, cue.xy, aspect) < 0.075 for cue in visible)
+        return history.grave_age(xy, aspect, 0.094) < 3.5
+
+    # A large dying minion can outrank the actual boss. Filter before ranking,
+    # even for earlier kills. A live bar or outline reopens the spot.
+    def exclude_body(xy: Vec) -> bool:
+        # Within reach, also check the surrounding death animation before
+        # selecting a body. Farther out only an overlapping grave bars
+        # pursuit. An adjacent stationary boss can still be approached.
+        radius = 0.18 if _distance(xy, hero, aspect) <= _MILLER_REACH else 0.095
+        return unoccupied_kill(xy) or (
+            history.grave_age(xy, aspect, radius) < 6.0 and history.rigid(xy, aspect, stale=False)
+        )
+
+    body = (
+        locate_miller(boxes, previous.miller_xy if previous else None, exclude=exclude_body)
+        if boss_active
+        else None
+    )
     nearby = []
     for xy, score, distance in proposals:
         # A kill leaves a bright, enemy-shaped corpse. A visible bar or outline
@@ -692,7 +720,7 @@ def observe(
         # Inside melee range, require motion through the center of a faint box.
         tight = score < 0.25 and distance < 0.19
         moving = any(_distance(xy, p, aspect) < (0.035 if tight else 0.06) for p in motion)
-        if fallen and _distance(xy, fallen, aspect) < 0.094:
+        if unoccupied_kill(xy) or (xy != body and fallen and _distance(xy, fallen, aspect) < 0.094):
             # The death animation moves and can produce a very strong box.
             # Reacquire here only from a live outline or health bar.
             continue
@@ -726,7 +754,48 @@ def observe(
         elif score >= 0.32 and not recovering:
             # Looking at a proposal can reveal an outline. It cannot authorize a strike.
             candidates.append(Target(xy, "FOLO proposal", score))
-    body = locate_miller(boxes, previous.miller_xy if previous else None) if boss_active else None
+
+    # Hovered proposals have already had a chance to expose a live cue.
+    probe = (
+        tracked
+        if not boss_active
+        and previous
+        and previous.target
+        and previous.target.source == "FOLO proposal"
+        and 0.10 <= now - previous.seen <= 0.24
+        else None
+    )
+
+    def is_rigid(xy: Vec, *, stale: bool = False) -> bool:
+        inspected = probe is not None and _distance(probe, xy, aspect) < 0.045
+        return history.rigid(xy, aspect, stale=stale, inspected=inspected)
+
+    # Remove rigid detections from the pack before ranking. A stale lock on
+    # the body must not displace another enemy or authorize a crowd skill.
+    rejected_boxes: list[Vec] = []
+
+    def rejected_here(xy: Vec) -> bool:
+        return any(_distance(xy, p, aspect) < 0.04 for p in rejected_boxes)
+
+    def near_kill(xy: Vec) -> bool:
+        # Even during recovery a distant, unrelated enemy can be idle.
+        return xy != body and (
+            (recovering and not boss_active and _distance(xy, hero, aspect) <= 0.19)
+            or history.grave_age(xy, aspect, 0.18) < 6.0
+        )
+
+    candidates = [t for t in candidates if _distance(t.xy, hero, aspect) <= 0.52]
+    if history.kills:
+        for candidate in candidates:
+            xy = candidate.xy
+            if candidate.source == "FOLO" and near_kill(xy) and not rejected_here(xy) and is_rigid(xy):
+                rejected_boxes.append(xy)
+                history = history.inspected(xy)
+
+    if rejected_boxes:
+        for i, candidate in enumerate(candidates):
+            if candidate.source == "FOLO" and candidate.xy != body and rejected_here(candidate.xy):
+                candidates[i] = Target(candidate.xy, "FOLO proposal", min(candidate.score, 0.72))
 
     def priority(target: Target) -> float:
         distance = _distance(target.xy, hero, aspect)
@@ -737,11 +806,10 @@ def observe(
         wounded = target.source == "health bar" and distance <= 0.185
         # Prefer the Miller when already in reach. Never chase him through
         # a closer pack, or switch from a reliable outline to a weak box.
-        boss = body is not None and distance <= 0.175 and _distance(target.xy, body, aspect) <= 0.095
+        boss = body is not None and distance <= _MILLER_REACH and _distance(target.xy, body, aspect) <= 0.095
         bonus = 0.13 if boss and target.source in ("health bar", "target outline") else 0.0
         return distance - 0.34 * target.score - (0.155 if locked else 0) - (0.055 if wounded else 0) - bonus
 
-    candidates = [t for t in candidates if _distance(t.xy, hero, aspect) <= 0.52]
     confirmed = [t for t in candidates if t.source not in ("approaching motion", "FOLO proposal")]
     target = min(confirmed or candidates, key=priority, default=None)
     seen = now
@@ -761,7 +829,9 @@ def observe(
             and target.source == "FOLO"
             and _distance(tracked, target.xy, aspect) > 0.11
         )
-        rejected = not boss_active and previous.target.source == "FOLO" and history.stationary(tracked, aspect)
+        rejected = previous.target.source == "FOLO" and (
+            rejected_here(tracked) or (not boss_active and history.stationary(tracked, aspect))
+        )
         if not rejected and (not confirmed or brief_flash):
             target = Target(tracked, previous.target.source, previous.target.score)
             seen = previous.seen
@@ -771,24 +841,13 @@ def observe(
     windup = None if boss_active else scan_windup(rgb, now, prior_charge, shift, channels=windup_ch)
     thunder_frames = min(2, 1 + (previous.thunder_frames if previous else 0)) if thunder_equipped(a) else 0
     pack = tuple(t for t in confirmed if t.source != "FOLO" or t.score >= 0.58)
-    # A weak proposal inspected on the preceding scan has already had a
-    # chance to expose a live outline. A jump in confidence alone shouldn't
-    # start a swing against the same rigid patch when the camera pans.
-    just_inspected = bool(
-        not boss_active
-        and previous
-        and previous.target
-        and previous.target.source == "FOLO proposal"
-        and 0.10 <= now - previous.seen <= 0.24
-        and tracked
-        and target
-        and _distance(tracked, target.xy, aspect) < 0.045
-    )
     rigid = bool(
         target
         and target.source == "FOLO"
         and _distance(target.xy, hero, aspect) <= 0.19
-        and history.rigid(target.xy, aspect, stale=seen < now, inspected=just_inspected)
+        # Current post-kill candidates already passed the check before ranking.
+        and (seen < now or not history.kills or not near_kill(target.xy))
+        and is_rigid(target.xy, stale=seen < now)
     )
     if target and seen == now and not boss_active:
         # Refresh a rejected patch only while the pixels still move with the
@@ -805,7 +864,7 @@ def observe(
         and target
         and target.source == "FOLO"
         and not rigid
-        and _distance(target.xy, hero, aspect) <= 0.175
+        and _distance(target.xy, hero, aspect) <= _MILLER_REACH
     ):
         # An extrapolated position cannot overturn an earlier rejection. A new
         # detection, bar or outline can. This check does not affect pursuit.
@@ -867,7 +926,7 @@ def melee_command(
         return None
     in_reach = 0.163 if striking else 0.145
     if encounter.on_miller(t) and encounter.time == encounter.seen:
-        in_reach = 0.175
+        in_reach = _MILLER_REACH
     if distance <= in_reach:
         if encounter.rigid and t.source == "FOLO":
             return None
