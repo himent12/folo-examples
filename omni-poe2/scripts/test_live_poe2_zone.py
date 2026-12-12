@@ -346,9 +346,9 @@ class AreaTransitionTests(unittest.TestCase):
                 patch.object(brain, "_maybe_start_async_ocr"),
             ):
                 pending = brain.prepare_scan(frame, async_ocr=background)
-            if background:
-                brain._ocr_pending = (brain._scan_gen, header)
-            out, save = brain.commit_scan_and_decide(pending, _make_tel())
+                if background:
+                    brain._ocr_pending = (brain._scan_gen, header)
+                out, save = brain.commit_scan_and_decide(pending, _make_tel())
             self.assertTrue(out["control"]["pause_inputs"], out["macro"])
             self.assertFalse(any(out["control"]["buttons"].values()))
             self.assertIsNone(brain._map_memory)

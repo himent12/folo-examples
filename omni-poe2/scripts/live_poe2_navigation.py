@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
 from live_poe2_capture import estimate_camera_flow
+from live_poe2_control import MAX_INPUT_AGE_S
 from live_poe2_encounter import Encounter
 from live_poe2_path import MapRoute, clearance_in, open_detour
 from live_poe2_quest import QuestScan
@@ -104,6 +105,7 @@ class PreparedScan:
     route: MapRoute | None = None
     encounter: Encounter | None = None
     quest: QuestScan | None = None
+    ocr_frame: Image.Image | np.ndarray | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass
@@ -118,15 +120,24 @@ class ScanTiming:
         """A camera-adjusted track still depends on the frame that last saw the enemy."""
         self.scan = stamp
         scene = pending.encounter
-        if scene is None or scene.target is None or scene.seen == scene.time:
+        if scene is None or scene.target is None:
+            self.target = None
+        elif scene.seen == scene.time:
             self.target = stamp
+
+    def fresh_target(self, scene: Encounter | None, now: float) -> Encounter | None:
+        """Discard an expired sighting before it can affect pursuit, dodging or healing."""
+        if self.target is None or 0 <= now - self.target < MAX_INPUT_AGE_S:
+            return scene
+        self.target = None
+        return replace(scene, target=None) if scene is not None else None
 
     def bind(self, ctrl: dict[str, Any]) -> None:
         """A faster HUD tick cannot grant a new deadline to a cached decision."""
         stamp = self.scan
         if stamp is None:
             return
-        if ctrl.get("cursor_mode") == "melee_target" and self.target is not None:
+        if ctrl.get("cursor_mode") in ("melee_target", "nav_unstuck") and self.target is not None:
             stamp = min(stamp, self.target)
         if ctrl.get("buttons", {}).get("secondary_skill"):
             if self.cast is None:

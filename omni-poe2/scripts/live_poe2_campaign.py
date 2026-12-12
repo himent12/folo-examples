@@ -30,7 +30,7 @@ from live_poe2_path import MapRoute, plan_route
 from live_poe2_trail import MapTrail
 from live_poe2_quest import QuestObserver, QuestScan, QuestState, scan_quest_frame, scan_stop_cue
 from live_poe2_control import FlaskStatus
-from live_poe2_survival import FlaskPlan, Survival, pack_roll_requested
+from live_poe2_survival import FlaskPlan, Survival, has_active_threat, pack_roll_requested
 from live_poe2_steps import (
     DEFAULT_STATE_PATH,
     CampaignStep,
@@ -69,7 +69,7 @@ class CampaignMacroBrain:
         scan_hz: float = 4.0,
         starter_monk: bool = False,
         guide: MapTrail | None = None,
-        clock: Any = time.monotonic,
+        clock: Any = time.perf_counter,
     ) -> None:
         self._steps = load_campaign_steps(campaign_path)
         self._by_id = {s.id: i for i, s in enumerate(self._steps)}
@@ -174,7 +174,7 @@ class CampaignMacroBrain:
         self._plates = PlateApproach()
         self._quest = None
         self._encounter = None
-        self._flask = FlaskPlan()
+        self._flask.reset()
         self._click_until = -1e9
         self._click_kind = ""
         self._reset_navigation()
@@ -201,7 +201,7 @@ class CampaignMacroBrain:
                 self._thunder.cancel()
                 self._encounter = None
                 self._survival = Survival()
-                self._flask = FlaskPlan()
+                self._flask.reset()
                 self._plates.reset()
                 self._scan_gen += 1
                 if not self._nav.blocked or disarmed:
@@ -281,22 +281,6 @@ class CampaignMacroBrain:
             st = self._steps[self._idx]
             rew = f" · Reward: {st.permanent_reward}" if st.permanent_reward else ""
             return f"Act {st.act} · {st.zone_name}: {st.objective}{rew}"
-
-    def _has_active_threat(self, tel: dict[str, Any]) -> bool:
-        risk = _finite(tel.get("cur_threat_risk"), 0.0)
-        if risk >= 0.35 or _finite(tel.get("hp_pct"), 1.0) < 0.72:
-            return True
-        raw_boxes = tel.get("cur_boxes")
-        if isinstance(raw_boxes, (list, tuple)):
-            for b in raw_boxes:
-                if not isinstance(b, dict):
-                    continue
-                cid = b.get("class_id")
-                if isinstance(cid, bool) or cid not in (1, 2, 3):
-                    continue
-                if _finite(b.get("score"), 0.0) >= 0.34:
-                    return True
-        return False
 
     def _pulse_click(self, now: float, kind: str, cooldown_s: float, hold_s: float = 0.055) -> bool:
         """Hold LMB cleanly for `hold_s` (~55 ms) per click so 60+ Hz ticks never drop a UI/loot click."""
@@ -422,8 +406,6 @@ class CampaignMacroBrain:
             full_scan = replace(full_scan, menu_open=not dialog, dialog_open=dialog)
         if full_scan.death_screen or full_scan.menu_open or full_scan.dialog_open:
             return PreparedScan(scan_gen, full_scan, now, quest=quest)
-        if enable_ocr and async_ocr:
-            self._maybe_start_async_ocr(frame_arg, scan_gen)
         route = None
         if river:
             prior = previous.route if previous and 0 < now - previous.time < 0.55 else None
@@ -444,7 +426,8 @@ class CampaignMacroBrain:
             gray, shift = measure_travel(frame_arg, previous, now)
             if route and route.shift is not None:
                 shift = route.shift
-        return PreparedScan(scan_gen, full_scan, now, gray, shift, route, seen, quest)
+        ocr_frame = frame_arg if enable_ocr and async_ocr else None
+        return PreparedScan(scan_gen, full_scan, now, gray, shift, route, seen, quest, ocr_frame)
 
     def scan_if_due(
         self,
@@ -502,6 +485,11 @@ class CampaignMacroBrain:
             scan = pending.scan
             if pending.generation != self._scan_gen:
                 return None
+            if pending.ocr_frame is not None:
+                # Prepared scans can still be rejected for age, pause or reset.
+                # Only accepted pixels may count towards zone progress.
+                self._maybe_start_async_ocr(pending.ocr_frame, pending.generation)
+                pending = replace(pending, ocr_frame=None)
             self._last_scan = scan
             self._encounter = pending.encounter
             town_reading = False
@@ -598,6 +586,7 @@ class CampaignMacroBrain:
         flask_status: FlaskStatus | None = None,
     ) -> dict[str, Any]:
         now = float(self._clock())
+        self._encounter = self._timing.fresh_target(self._encounter, now)
         step = self._steps[self._idx]
         flow_spd = _finite(
             obs_flow_speed if obs_flow_speed is not None else tel.get("observed_flow_speed"),
@@ -796,7 +785,7 @@ class CampaignMacroBrain:
                 detail = "Leave arena corner" if walking else "Reacquire the Miller"
                 return _attach(ctrl, "COMBAT", detail, force_valid=True, moving=walking)
         elif not step.is_town:
-            threat_now = melee or self._has_active_threat(tel)
+            threat_now = melee or has_active_threat(tel)
             if threat_now:
                 self._last_combat_t = now
             if threat_now or (now - self._last_combat_t) <= 0.45:
@@ -973,7 +962,7 @@ class CampaignMacroBrain:
         return out
 
 
-def build_macro_from_args(args: Any, *, clock: Any = time.monotonic, guide: MapTrail | None = None) -> CampaignMacroBrain | None:
+def build_macro_from_args(args: Any, *, clock: Any = time.perf_counter, guide: MapTrail | None = None) -> CampaignMacroBrain | None:
     """Construct the two-layer `CampaignMacroBrain` when any campaign CLI option is provided."""
     if not (
         getattr(args, "campaign", False)

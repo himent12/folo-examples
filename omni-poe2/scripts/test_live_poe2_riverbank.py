@@ -368,7 +368,13 @@ class StarterMonkTests(unittest.TestCase):
         tel["cur_boxes"] = [dict(b, w=0.20)]
         self.assertTrue(urgent_evasion(tel, boss))
 
-    def test_cached_and_camera_tracked_targets_keep_original_capture_deadline(self):
+    def test_cached_target_expires_before_next_full_scan(self):
+        self._assert_expired_target(tracked=False)
+
+    def test_new_camera_shift_does_not_renew_target_for_escape_at_low_life(self):
+        self._assert_expired_target(tracked=True)
+
+    def _assert_expired_target(self, *, tracked):
         backend = DummyInputBackend()
         backend.cursor = (816, 381)
         controller = DesktopController(ControllerConfig(enable_control=True), backend=backend, clock=self.clock)
@@ -376,8 +382,8 @@ class StarterMonkTests(unittest.TestCase):
         controller.set_armed(True)
         box = {"class_id": 1, "cx": 0.56, "cy": 0.46, "w": 0.04, "h": 0.1, "score": 0.94}
 
-        def decide(pending, stamp):
-            tel, _ = self.brain.commit_scan_and_decide(pending, dict(_make_tel(), captured_at=stamp))
+        def decide(pending, stamp, hp=0.96):
+            tel, _ = self.brain.commit_scan_and_decide(pending, dict(_make_tel(hp_pct=hp), captured_at=stamp))
             return tel
 
         original = self.clock() - 0.13
@@ -385,19 +391,22 @@ class StarterMonkTests(unittest.TestCase):
         self.assertTrue(first["control"]["buttons"]["primary_attack"])
         controller.apply(first)
         self.assertIn("LMB", controller._held_mouse)
-        fresh = self.clock.advance(0.03)
+        fresh = self.clock.advance(0.06 if tracked else 0.03)
         pending = self.brain.prepare_scan(beach(), det_boxes=[], frame_time=fresh)
-        self.assertIsNone(pending)
-        cached = decide(pending, fresh)
-        self.assertEqual(cached["control"]["observed_at"], original)
-        controller.apply(cached)
-        self.assertNotIn("LMB", controller._held_mouse)
-        fresh = self.clock.advance(0.03)
-        tracked = self.brain.prepare_scan(beach(), det_boxes=[], frame_time=fresh)
-        self.assertLess(tracked.encounter.seen, tracked.encounter.time)
-        out = decide(tracked, fresh)
-        self.assertEqual(out["control"]["observed_at"], original)
+        if tracked:
+            self.assertLess(pending.encounter.seen, pending.encounter.time)
+            self.assertIsNotNone(pending.encounter.target)
+        else:
+            self.assertIsNone(pending)
+        # Low but steady life must not trigger escape from the expired track.
+        self.brain._survival._hp = 0.35
+        out = decide(pending, fresh, hp=0.35)
+        self.assertIsNone(self.brain._encounter.target)
+        self.assertEqual(out["control"]["observed_at"], fresh if tracked else original)
+        self.assertFalse(out["control"]["buttons"]["primary_attack"])
+        self.assertFalse(out["control"]["buttons"]["dodge_roll"])
         controller.apply(out)
+        self.assertNotIn("LMB", controller._held_mouse)
         self.assertEqual(backend.events.count(("mouse", ("LMB", True))), 1)
         fresh = self.clock.advance(0.12)
         seen = decide(self.brain.prepare_scan(beach(), det_boxes=[box]), fresh)
@@ -511,7 +520,8 @@ class StarterMonkTests(unittest.TestCase):
         backend = DummyInputBackend()
         controller = DesktopController(ControllerConfig(enable_control=True), backend=backend, clock=clock)
         controller.set_armed(True)
-        brain = CampaignMacroBrain(step_id="a1_riverbank", clock=clock)
+        brain = CampaignMacroBrain(step_id="a1_riverbank", clock=clock, enable_ocr=True)
+        brain._maybe_start_async_ocr = mock.Mock()
         original = brain.prepare_scan
 
         def prepare(*args, **kwargs):
@@ -539,6 +549,7 @@ class StarterMonkTests(unittest.TestCase):
                 self.assertIn("expired", loop.snapshot()[6])
                 self.assertEqual(brain.prepare_scan.call_count, int(slow_scan))
                 brain.commit_scan_and_decide.assert_not_called()
+                brain._maybe_start_async_ocr.assert_not_called()
                 self.assertFalse(backend.events)
             finally:
                 finish.set()

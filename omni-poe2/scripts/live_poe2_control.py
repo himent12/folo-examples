@@ -427,6 +427,8 @@ class DesktopController:
             if want:
                 self._status = "ARMED [F8]"
             else:
+                # Keep the physical cooldown, but never replay old life readings after re-arming.
+                self._last_flask = None
                 self._status = "DISARMED [F8]" if released else "RELEASE RETRY"
 
     def toggle_armed(self) -> bool:

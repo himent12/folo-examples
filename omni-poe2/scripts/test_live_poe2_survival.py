@@ -97,6 +97,40 @@ class SurvivalTests(unittest.TestCase):
         self.assertFalse(use(2 * cooldown + 0.05, 0.28))
         self.assertEqual(backend.events.count(("key", ("1", True))), 2)
 
+    def test_healing_and_pause_cannot_resurrect_an_old_flask_threshold(self):
+        from live_poe2_control import ControllerConfig, DesktopController
+        from test_live_poe2_control_and_build import DummyInputBackend
+
+        clock = _FakeClock()
+        brain = CampaignMacroBrain(step_id="a1_riverbank", starter_monk=True, clock=clock)
+        backend = DummyInputBackend()
+        controller = DesktopController(ControllerConfig(enable_control=True), backend=backend, clock=clock)
+        self.addCleanup(controller.close)
+        controller.set_armed(True)
+
+        def tick(hp, delay=0.2):
+            stamp = clock.advance(delay)
+            tel, _ = brain.commit_scan_and_decide(
+                brain.prepare_scan(bottles(41)),
+                dict(_make_tel(hp_pct=hp), captured_at=stamp),
+                flask_status=controller.flask_status,
+            )
+            controller.apply(tel)
+            return tel["control"]["buttons"]["life_flask"]
+
+        self.assertTrue(tick(0.14))
+        self.assertFalse(tick(0.90))
+        brain.set_navigation_active(False)
+        brain.set_navigation_active(True)
+        self.assertFalse(tick(0.50))  # Physical cooldown remains in force.
+        self.assertTrue(tick(0.50, 0.7))
+        self.assertIsNotNone(controller.flask_status.last_press)
+        controller.set_armed(False)
+        controller.set_armed(True)
+        self.assertIsNone(controller.flask_status.last_press)
+        self.assertFalse(controller.flask_status.ready)
+        self.assertEqual(backend.events.count(("key", ("1", True))), 2)
+
     def test_failed_press_does_not_consume_dose_or_cooldown(self):
         from live_poe2_control import ControllerConfig, DesktopController
         from test_live_poe2_control_and_build import DummyInputBackend

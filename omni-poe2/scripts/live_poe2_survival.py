@@ -11,6 +11,7 @@ from live_poe2_checkpoint import CheckpointRetreat
 from live_poe2_control import ControllerConfig, FlaskStatus
 from live_poe2_miller import flank
 from live_poe2_path import MapRoute, clearance_in
+from live_poe2_steps import _finite
 from live_poe2_volley import sidestep
 
 if TYPE_CHECKING:
@@ -24,16 +25,22 @@ class FlaskPlan:
     """Remember life at the last accepted key-down. Offline runs simulate successful taps."""
 
     last_hp: float = 1.0
-    pressed_at: float = -math.inf
+    confirmed_at: float = -math.inf
+    simulated_at: float = -math.inf
+
+    def reset(self) -> None:
+        """Forget the previous life threshold without replaying a confirmed dose after a pause."""
+        self.last_hp = 1.0
+        self.simulated_at = -math.inf
 
     def request(self, hp: float, scene: Encounter | None, now: float, status: FlaskStatus | None) -> bool:
         """Use the dispatcher's actual cooldown in live play and simulate it in offline replays."""
         if status is None:
-            ready = now - self.pressed_at >= ControllerConfig.flask_cooldown_s
+            ready = now - self.simulated_at >= ControllerConfig.flask_cooldown_s
         else:
             ready = status.ready
-            if status.last_press and status.last_press[0] > self.pressed_at:
-                self.pressed_at, self.last_hp = status.last_press
+            if status.last_press and status.last_press[0] > self.confirmed_at:
+                self.confirmed_at, self.last_hp = status.last_press
         if hp >= 0.80:
             self.last_hp = 1.0
         fill = scene.flask if scene else None
@@ -44,7 +51,7 @@ class FlaskPlan:
             threshold = 0.76
         if 0.0 < hp < threshold and hp <= self.last_hp - 0.14:
             if status is None:
-                self.last_hp, self.pressed_at = hp, now
+                self.last_hp, self.simulated_at = hp, now
             return True
         return False
 
@@ -98,6 +105,24 @@ def life_flask_fill(frame: np.ndarray) -> float | None:
         if neck.any():
             filled += int(neck.sum()) + round(669 * scale) - round(667 * scale)
     return filled / (round(704 * scale) - round(663 * scale))
+
+
+def has_active_threat(tel: dict) -> bool:
+    """Pause non-combat campaign actions for danger visible in the latest model result."""
+    risk = _finite(tel.get("cur_threat_risk"), 0.0)
+    if risk >= 0.35 or _finite(tel.get("hp_pct"), 1.0) < 0.72:
+        return True
+    raw_boxes = tel.get("cur_boxes")
+    if isinstance(raw_boxes, (list, tuple)):
+        for b in raw_boxes:
+            if not isinstance(b, dict):
+                continue
+            cid = b.get("class_id")
+            if isinstance(cid, bool) or cid not in (1, 2, 3):
+                continue
+            if _finite(b.get("score"), 0.0) >= 0.34:
+                return True
+    return False
 
 
 def pack_roll_requested(tel: dict) -> bool:
