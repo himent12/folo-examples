@@ -626,11 +626,12 @@ pub fn tactical_threat_risk(boxes: &[(u32, f32, f32, f32, f32)], hp_pct: f32) ->
 
 fn print_usage() {
     eprintln!(
-        "Usage: cargo run --release -p folo-omni --example omni-poe2 -- <subcommand> [options]\n\
+        "Usage: cargo run --release --bin omni-poe2 -- <subcommand> [options]\n\
          \n\
          Subcommands:\n\
          \x20 pack         Pack real PoE2 frames + GPU boxes into .fep shards (or --from-sim)\n\
          \x20 train        Train FoloOmniModel + OmniActorCritic RL + optional TD(lambda) ValueHead\n\
+         \x20 train-encounter  Fit one CPU encounter critic from scored scenes (--scenes FILE)\n\
          \x20 eval         Evaluate on unseen PoE2 clips (forecasting, occlusion, ACS, RL+MPC)\n\
          \x20 sim-eval     Closed-loop PoE2 Boss Arena Simulator head-to-head RL/MPC stress-test\n\
          \x20 video-infer  Run live 4 Hz TemporalDetect + 8-branch BatchedRollout HUD inference\n\
@@ -659,6 +660,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("pack") => pack::run_pack(&args[1..]),
         Some("train") => train::run_train(&args[1..]),
+        Some("train-encounter") => live::fit::run(&args[1..]),
         Some("eval") => eval::run_eval(&args[1..]),
         Some("sim-eval") => sim_eval::run_sim_eval(&args[1..]),
         Some("video-infer") => video_infer::run_video_infer(&args[1..]),

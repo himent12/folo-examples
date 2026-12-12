@@ -23,6 +23,13 @@ fn weak_enemies_are_opt_in_and_separate_from_threat_scoring() {
     let cmd = ["--stdin-frames".into(), "--enemy-proposals".into()];
     assert!(parse_live_cli(&cmd).unwrap().enemy_proposals);
     assert!(!parse_live_cli(&cmd[..1]).unwrap().enemy_proposals);
+    let args =
+        |mode: &str, n: &str| ["--stdin-frames", "--mode", mode, "--encounter-q", n].map(str::to_owned);
+    assert!(parse_live_cli(&args("mpc", "1")).is_err());
+    assert!(parse_live_cli(&args("reflex", "4")).is_err());
+    let optional = parse_live_cli(&args("hybrid", "3")).unwrap();
+    assert!(optional.enemy_proposals);
+    assert_eq!(optional.encounter_q, 3);
     let enemy = |score| Detection { class: 1, score, bbox: Xyxy::new(1.0, 1.0, 8.0, 8.0) };
     let mut dets = vec![enemy(0.65), enemy(0.25), enemy(0.16)];
     let weak = super::session::split_proposals(&mut dets, 32.0, 32.0);

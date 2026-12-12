@@ -15,6 +15,8 @@
 
 mod bench;
 pub mod control;
+mod encounter;
+pub mod fit;
 pub mod protocol;
 mod scoring;
 mod session;
@@ -44,6 +46,7 @@ const LIVE_VALUE_FLAGS: &[&str] = &[
     "--device",
     "--out-subdir",
     "--actor-critic",
+    "--encounter-q",
     "--value-head",
     "--mode",
     "--reflex-stride",
@@ -113,6 +116,8 @@ pub struct LiveCliConfig {
     pub reflex_stride: usize,
     /// Report weak enemy candidates separately from actionable detections.
     pub enemy_proposals: bool,
+    /// Number of optional enemy-layout Q checkpoints, zero to disable.
+    pub encounter_q: usize,
     pub horizon: usize,
     pub sample_steps: usize,
     pub benchmark_ticks: usize,
@@ -143,6 +148,10 @@ pub fn parse_live_cli(args: &[String]) -> Result<LiveCliConfig, Box<dyn std::err
         None if fast_actor_only => LiveMode::FastActor,
         None => LiveMode::Mpc,
     };
+    let encounter_q: usize = parse_arg(args, "--encounter-q", 0)?;
+    if encounter_q > 3 || (encounter_q != 0 && mode == LiveMode::Mpc) {
+        return Err("--encounter-q requires 1..=3 with reflex, hybrid or fast mode (0 disables it)".into());
+    }
     let default_stride = if mode == LiveMode::Hybrid { 15usize } else { 0usize };
     let reflex_stride: usize = parse_arg(args, "--reflex-stride", default_stride)?;
     if mode == LiveMode::Hybrid && reflex_stride < 2 {
@@ -189,7 +198,8 @@ pub fn parse_live_cli(args: &[String]) -> Result<LiveCliConfig, Box<dyn std::err
         stdin_frames,
         fast_actor_only: mode == LiveMode::FastActor,
         no_imagined_rgb: has_flag(args, "--no-imagined-rgb"),
-        enemy_proposals: has_flag(args, "--enemy-proposals"),
+        enemy_proposals: encounter_q > 0 || has_flag(args, "--enemy-proposals"),
+        encounter_q,
     })
 }
 
@@ -274,7 +284,13 @@ pub fn run_live(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let model_path = out_dir.join("omni_poe2.folo");
     let (model, using_f16) = load_omni_model_on_device(&model_path, device, cli.want_f16, true)?;
     let (ac_opt, vh_opt) = match critic_path {
-        CriticPath::ActorCritic(p) => (Some(load_omni_actor_critic(&p, device)?.0), None),
+        CriticPath::ActorCritic(p) => {
+            let (ac, meta) = load_omni_actor_critic(&p, device)?;
+            if cli.encounter_q > 0 && meta.action_space != crate::action_space() {
+                return Err("--encounter-q needs the PoE2 action order in the primary checkpoint".into());
+            }
+            (Some(ac), None)
+        }
         CriticPath::ValueHead(p) => (None, Some(WorldValueHead::load_folo(&p, device)?)),
         CriticPath::None => (None, None),
     };
@@ -302,6 +318,9 @@ pub fn run_live(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
 
+    if cli.encounter_q > 0 {
+        session.enable_encounter_q(&out_dir, cli.encounter_q)?;
+    }
     let ready = session.ready_response();
     eprintln!(
         "[omni-poe2 live] ready: {} ({:.2}M @ {}x{}, {}, {}, mem={}ch, mode={}, stride={}, prior={}, h={}, steps={})",
