@@ -318,6 +318,14 @@ class ControllerConfig:
     cursor_deadzone_px: float = 4.0
 
 
+@dataclass(frozen=True)
+class FlaskStatus:
+    """Cooldown and life at the most recent successful flask key-down."""
+
+    ready: bool
+    last_press: tuple[float, float] | None
+
+
 class DesktopController:
     """Fail-safe 60+ Hz controller translating `FLR1` `control` payloads to user-space inputs."""
 
@@ -350,6 +358,7 @@ class DesktopController:
         self._held_mouse: set[str] = set()
         self._tap_until: dict[str, float] = {}
         self._last_trigger: dict[str, float] = {}
+        self._last_flask: tuple[float, float] | None = None
         self._last_sent_cursor: tuple[int, int] | None = None
         self._glide: CursorGlide | None = None
         self._input_until: float | None = None
@@ -392,13 +401,14 @@ class DesktopController:
             return not self.enabled or (self.armed and self._status in ("ARMED [F8]", "MACRO PAUSED"))
 
     @property
-    def flask_ready(self) -> bool | None:
+    def flask_status(self) -> FlaskStatus | None:
         """Expose the actual tap cooldown to the campaign. Preview runs simulate their own taps."""
         with self._lock:
             if not self.enabled:
                 return None
             last = self._last_trigger.get("life_flask")
-            return self.armed and (last is None or self._clock() - last >= self.cfg.flask_cooldown_s)
+            ready = self.armed and (last is None or self._clock() - last >= self.cfg.flask_cooldown_s)
+            return FlaskStatus(ready, self._last_flask)
 
     def set_armed(self, on: bool) -> None:
         with self._lock:
@@ -614,6 +624,9 @@ class DesktopController:
                 return
 
     def _aim(self, ctrl: dict[str, Any], now: float, rect: Rect, cur_pos: Point, target: Point) -> bool:
+        if ctrl.get("cursor_mode") == "skill_windup":
+            self._glide = None
+            return True
         mode = glide_mode(ctrl) if self.cfg.move_style == "wasd" else None
         if mode is None:
             self._glide = None
@@ -670,10 +683,13 @@ class DesktopController:
                 return self._status
 
             stamp = tel.get("captured_at", now)
-            if not isinstance(stamp, (float, int)) or not 0 <= self._clock() - stamp < MAX_INPUT_AGE_S:
-                self._status = "ARMED · WAIT" if self.release_all() else "RELEASE RETRY"
-                return self._status
-            self._input_until = stamp + MAX_INPUT_AGE_S
+            observed = ctrl.get("observed_at", stamp)
+            dispatch = float(self._clock())
+            for source in (stamp, observed):
+                if not isinstance(source, (float, int)) or not 0 <= dispatch - source < MAX_INPUT_AGE_S:
+                    self._status = "ARMED · WAIT" if self.release_all() else "RELEASE RETRY"
+                    return self._status
+            self._input_until = min(stamp, observed) + MAX_INPUT_AGE_S
             if self._uses_global_hotkeys and self._glide_thread is None:
                 self._glide_thread = threading.Thread(target=self._run_glide, name="folo-cursor", daemon=True)
                 self._glide_thread.start()
@@ -730,15 +746,20 @@ class DesktopController:
                 last_t = self._last_trigger.get(slot)
                 if slot == "dodge_roll" and not release_ok:
                     want = False
-                if want and (last_t is None or (now - last_t) >= cd_s):
-                    self._last_trigger[slot] = now
-                    self._tap_until[slot] = now + self.cfg.tap_duration_s
-                tap_end = self._tap_until.get(slot)
-                active_tap = tap_end is not None and now < tap_end
-                if not active_tap and not self._set_bind(bind_val, False):
+                if now < self._tap_until.get(slot, -math.inf):
+                    continue
+                # A failed release is still a held key. It cannot start a second tap.
+                if not self._set_bind(bind_val, False):
                     release_ok = False
-                elif active_tap:
-                    self._set_bind(bind_val, True)
+                    continue
+                if not want or not bind_val.strip() or (last_t is not None and now - last_t < cd_s):
+                    continue
+                if self._set_bind(bind_val, True):
+                    pressed = float(self._clock())
+                    self._last_trigger[slot] = pressed
+                    self._tap_until[slot] = pressed + self.cfg.tap_duration_s
+                    if slot == "life_flask":
+                        self._last_flask = (pressed, _unit(tel.get("hp_pct"), 1.0))
 
             if self._input_until is None or self._expired():
                 return self._status

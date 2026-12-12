@@ -368,6 +368,43 @@ class StarterMonkTests(unittest.TestCase):
         tel["cur_boxes"] = [dict(b, w=0.20)]
         self.assertTrue(urgent_evasion(tel, boss))
 
+    def test_cached_and_camera_tracked_targets_keep_original_capture_deadline(self):
+        backend = DummyInputBackend()
+        backend.cursor = (816, 381)
+        controller = DesktopController(ControllerConfig(enable_control=True), backend=backend, clock=self.clock)
+        self.addCleanup(controller.close)
+        controller.set_armed(True)
+        box = {"class_id": 1, "cx": 0.56, "cy": 0.46, "w": 0.04, "h": 0.1, "score": 0.94}
+
+        def decide(pending, stamp):
+            tel, _ = self.brain.commit_scan_and_decide(pending, dict(_make_tel(), captured_at=stamp))
+            return tel
+
+        original = self.clock() - 0.13
+        first = decide(self.brain.prepare_scan(beach(), det_boxes=[box]), original)
+        self.assertTrue(first["control"]["buttons"]["primary_attack"])
+        controller.apply(first)
+        self.assertIn("LMB", controller._held_mouse)
+        fresh = self.clock.advance(0.03)
+        pending = self.brain.prepare_scan(beach(), det_boxes=[], frame_time=fresh)
+        self.assertIsNone(pending)
+        cached = decide(pending, fresh)
+        self.assertEqual(cached["control"]["observed_at"], original)
+        controller.apply(cached)
+        self.assertNotIn("LMB", controller._held_mouse)
+        fresh = self.clock.advance(0.03)
+        tracked = self.brain.prepare_scan(beach(), det_boxes=[], frame_time=fresh)
+        self.assertLess(tracked.encounter.seen, tracked.encounter.time)
+        out = decide(tracked, fresh)
+        self.assertEqual(out["control"]["observed_at"], original)
+        controller.apply(out)
+        self.assertEqual(backend.events.count(("mouse", ("LMB", True))), 1)
+        fresh = self.clock.advance(0.12)
+        seen = decide(self.brain.prepare_scan(beach(), det_boxes=[box]), fresh)
+        self.assertEqual(seen["control"]["observed_at"], fresh)
+        controller.apply(seen)
+        self.assertIn("LMB", controller._held_mouse)
+
     def test_glide_reaches_target_before_mouse_down_and_releases_on_menu(self) -> None:
         backend = DummyInputBackend()
         controller = DesktopController(ControllerConfig(enable_control=True), backend=backend, clock=self.clock)
@@ -441,6 +478,12 @@ class StarterMonkTests(unittest.TestCase):
             loop.stop()
 
     def test_synchronous_inference_drops_expired_frame(self) -> None:
+        self._assert_expired_before_commit(slow_scan=False)
+
+    def test_slow_pixel_scan_does_not_consume_campaign_actions(self) -> None:
+        self._assert_expired_before_commit(slow_scan=True)
+
+    def _assert_expired_before_commit(self, *, slow_scan):
         clock = _FakeClock()
         frame = Image.fromarray(beach())
         checked, finish = threading.Event(), threading.Event()
@@ -461,12 +504,24 @@ class StarterMonkTests(unittest.TestCase):
 
         class Client:
             def infer(self, frame, **kwargs):
-                clock.advance(0.2)
+                if not slow_scan:
+                    clock.advance(0.2)
                 return _make_tel(), None
 
         backend = DummyInputBackend()
         controller = DesktopController(ControllerConfig(enable_control=True), backend=backend, clock=clock)
         controller.set_armed(True)
+        brain = CampaignMacroBrain(step_id="a1_riverbank", clock=clock)
+        original = brain.prepare_scan
+
+        def prepare(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if slow_scan:
+                clock.advance(0.2)
+            return result
+
+        brain.prepare_scan = mock.Mock(side_effect=prepare)
+        brain.commit_scan_and_decide = mock.Mock(wraps=brain.commit_scan_and_decide)
         with mock.patch("live_poe2_loop.time.perf_counter", clock):
             loop = FastControlLoop(
                 Source,
@@ -477,10 +532,13 @@ class StarterMonkTests(unittest.TestCase):
                 horizon=2,
                 sample_steps=1,
                 want_imagined_rgb=False,
+                macro=brain,
             )
             try:
                 self.assertTrue(checked.wait(timeout=1), loop.snapshot()[4])
                 self.assertIn("expired", loop.snapshot()[6])
+                self.assertEqual(brain.prepare_scan.call_count, int(slow_scan))
+                brain.commit_scan_and_decide.assert_not_called()
                 self.assertFalse(backend.events)
             finally:
                 finish.set()

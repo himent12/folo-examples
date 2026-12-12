@@ -24,11 +24,12 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from live_poe2_navigation import PreparedScan, RouteNavigator, make_nav_control, measure_travel
+from live_poe2_navigation import PreparedScan, RouteNavigator, ScanTiming, make_nav_control, measure_travel
 from live_poe2_labels import PlateApproach
 from live_poe2_path import MapRoute, plan_route
 from live_poe2_trail import MapTrail
 from live_poe2_quest import QuestObserver, QuestScan, QuestState, scan_quest_frame, scan_stop_cue
+from live_poe2_control import FlaskStatus
 from live_poe2_survival import FlaskPlan, Survival, pack_roll_requested
 from live_poe2_steps import (
     DEFAULT_STATE_PATH,
@@ -106,6 +107,7 @@ class CampaignMacroBrain:
         # Runtime state (protected by `self._lock`).
         self._scan_gen: int = 0
         self._last_scan_t: float = -1e9
+        self._timing = ScanTiming()
         self._last_scan: UiFrameScan = UiFrameScan()
         self._last_combat_t: float = -1e9
         self._last_click_by_kind: dict[str, float] = {}
@@ -163,6 +165,7 @@ class CampaignMacroBrain:
         if clear_scan:
             self._last_scan_t = -1e9
             self._last_scan = UiFrameScan()
+            self._timing = ScanTiming()
         self._last_click_by_kind.clear()
         self._thunder.cancel()
         self._survival = Survival()
@@ -194,6 +197,7 @@ class CampaignMacroBrain:
         with self._lock:
             if self._navigation_active != active or (disarmed and self._nav.blocked):
                 self._navigation_active = active
+                self._timing = ScanTiming()
                 self._thunder.cancel()
                 self._encounter = None
                 self._survival = Survival()
@@ -340,6 +344,7 @@ class CampaignMacroBrain:
         det_boxes: list[dict[str, Any]] | None = None,
         *,
         async_ocr: bool = False,
+        frame_time: float | None = None,
         enemy_proposals: list[dict[str, Any]] | None = None,
     ) -> PreparedScan | None:
         """Run per-tick safety checks and a slower full pixel scan outside the lock.
@@ -358,6 +363,8 @@ class CampaignMacroBrain:
             melee = self._starter_monk and river
             after_boss = bool(self._quest and self._quest.stage == "boss_bar_lost")
             due = (now - self._last_scan_t) >= (min(self._scan_dt, 0.11) if melee else self._scan_dt)
+            if frame_time is not None and self._timing.scan is not None and now - self._last_scan_t >= 0.04:
+                due |= frame_time - self._timing.scan >= 0.11
             avoid_dir = self._nav.avoid(now)
             heading = self._nav.heading
             if melee and self._quest and self._quest.entrance_dir and now - self._last_scan_t < 0.35:
@@ -555,7 +562,7 @@ class CampaignMacroBrain:
         tel: dict[str, Any] | None,
         *,
         obs_flow_speed: float | None = None,
-        flask_ready: bool | None = None,
+        flask_status: FlaskStatus | None = None,
     ) -> tuple[dict[str, Any] | None, tuple[int, str, list[str]] | None]:
         """Atomically commit a prepared scan and run the state machine; returns `(tel_out, progress_to_save)`."""
         if not isinstance(tel, dict):
@@ -563,8 +570,10 @@ class CampaignMacroBrain:
         with self._lock:
             if not self._enabled:
                 return tel, None
+            if pending is not None and pending.generation == self._scan_gen:
+                self._timing.commit(pending, tel.get("captured_at"))
             to_save = self._commit_scan_locked(pending)
-            out = self._decide_locked(tel, obs_flow_speed=obs_flow_speed, flask_ready=flask_ready)
+            out = self._decide_locked(tel, obs_flow_speed=obs_flow_speed, flask_status=flask_status)
             return out, to_save
 
     def decide(
@@ -586,7 +595,7 @@ class CampaignMacroBrain:
         tel: dict[str, Any],
         *,
         obs_flow_speed: float | None = None,
-        flask_ready: bool | None = None,
+        flask_status: FlaskStatus | None = None,
     ) -> dict[str, Any]:
         now = float(self._clock())
         step = self._steps[self._idx]
@@ -618,12 +627,13 @@ class CampaignMacroBrain:
             self._was_moving = moving
             out = dict(tel)
             if ctrl_out is not None:
+                self._timing.bind(ctrl_out)
                 out["control"] = ctrl_out
             if force_valid:
                 out["recommendation_valid"] = True
             if self._starter_monk and step.id == "a1_riverbank" and ctrl_out and not ctrl_out.get("pause_inputs"):
                 hp = _finite(tel.get("hp_pct"), 1.0)
-                if self._navigation_active and self._flask.request(hp, self._encounter, now, flask_ready):
+                if self._navigation_active and self._flask.request(hp, self._encounter, now, flask_status):
                     ctrl_out["buttons"]["life_flask"] = True
                 out["callout_banner"] = detail
                 if self._encounter is not None and now - self._encounter.time < 0.25:
@@ -639,16 +649,9 @@ class CampaignMacroBrain:
             }
             if self._quest is not None:
                 quest = self._quest
+                out["macro"].update(quest.telemetry())
                 out["macro"].update(
-                    quest_stage=quest.stage,
-                    zone_cue=quest.scan.zone,
-                    quest_frame=quest.frame_index,
-                    quest_cues=list(quest.reliable),
-                    quest_events=[event.kind for event in quest.events],
-                    stop_cue=quest.stop_cue,
-                    boss_hp=quest.boss_hp,
                     thunder_ready=bool(self._encounter and self._encounter.thunder_frames >= 2),
-                    plate=quest.plate.kind if quest.plate else None,
                     flask_fill=self._encounter.flask if self._encounter else None,
                 )
                 if quest.boss_hp is not None and state_name in ("COMBAT", "EXPLORE"):
@@ -761,6 +764,8 @@ class CampaignMacroBrain:
                 self._click_until = -1e9
                 ctrl = make_nav_control(dx=0, dy=0, cursor_mode="melee_target", aim_xy=aim, hero_xy=hero_xy)
                 ctrl["buttons"]["secondary_skill"] = pressed
+                if not pressed:
+                    ctrl["cursor_mode"] = "skill_windup"
                 detail = "Falling Thunder" if pressed else "Falling Thunder · windup"
                 return _attach(ctrl, "COMBAT", detail, force_valid=True)
             if command is not None:

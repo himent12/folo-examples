@@ -41,8 +41,11 @@ button and checks its icon. The controller does not spend passive points.
 
 Window control uses the original capture time for the input deadline, including time
 spent in inference. With the default 150 ms budget, a result arriving after 140 ms
-has only 10 ms left. Held inputs and glides share that deadline. A missed flask
-request during cooldown can be retried when the controller is ready.
+has only 10 ms left. Held inputs, glides and cached targets share that deadline.
+Moving a target with camera motion does not refresh its timestamp. A late scan is
+discarded before the controller commits an interaction or advances the quest.
+The flask cooldown starts when the input backend accepts a press. A failed press
+can be retried on the next fresh reading.
 
 ## What to look for
 

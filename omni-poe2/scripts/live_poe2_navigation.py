@@ -106,6 +106,37 @@ class PreparedScan:
     quest: QuestScan | None = None
 
 
+@dataclass
+class ScanTiming:
+    """Keep capture times separate from the clock used to schedule scans and animation."""
+
+    scan: float | None = None
+    target: float | None = None
+    cast: float | None = None
+
+    def commit(self, pending: PreparedScan, stamp: float | None) -> None:
+        """A camera-adjusted track still depends on the frame that last saw the enemy."""
+        self.scan = stamp
+        scene = pending.encounter
+        if scene is None or scene.target is None or scene.seen == scene.time:
+            self.target = stamp
+
+    def bind(self, ctrl: dict[str, Any]) -> None:
+        """A faster HUD tick cannot grant a new deadline to a cached decision."""
+        stamp = self.scan
+        if stamp is None:
+            return
+        if ctrl.get("cursor_mode") == "melee_target" and self.target is not None:
+            stamp = min(stamp, self.target)
+        if ctrl.get("buttons", {}).get("secondary_skill"):
+            if self.cast is None:
+                self.cast = stamp
+            stamp = min(stamp, self.cast)
+        else:
+            self.cast = None
+        ctrl["observed_at"] = stamp
+
+
 def measure_travel(
     frame: Image.Image | np.ndarray, previous: PreparedScan | None, now: float
 ) -> tuple[np.ndarray, Vec | None]:

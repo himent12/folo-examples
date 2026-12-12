@@ -84,7 +84,7 @@ class SurvivalTests(unittest.TestCase):
             clock.t = 100.0 + elapsed
             pending = brain.prepare_scan(bottles(41))
             tel, _ = brain.commit_scan_and_decide(
-                pending, _make_tel(hp_pct=hp), flask_ready=controller.flask_ready
+                pending, _make_tel(hp_pct=hp), flask_status=controller.flask_status
             )
             controller.apply(tel)
             return tel["control"]["buttons"]["life_flask"]
@@ -96,6 +96,48 @@ class SurvivalTests(unittest.TestCase):
         self.assertTrue(use(cooldown + 0.01, 0.28))
         self.assertFalse(use(2 * cooldown + 0.05, 0.28))
         self.assertEqual(backend.events.count(("key", ("1", True))), 2)
+
+    def test_failed_press_does_not_consume_dose_or_cooldown(self):
+        from live_poe2_control import ControllerConfig, DesktopController
+        from test_live_poe2_control_and_build import DummyInputBackend
+
+        class RejectFirst(DummyInputBackend):
+            rejected = False
+
+            def key_event(self, key, down):
+                if key == "1" and down and not self.rejected:
+                    self.rejected = True
+                    return False
+                return super().key_event(key, down)
+
+        clock = _FakeClock()
+        brain = CampaignMacroBrain(step_id="a1_riverbank", starter_monk=True, clock=clock)
+        backend = RejectFirst()
+        controller = DesktopController(ControllerConfig(enable_control=True), backend=backend, clock=clock)
+        self.addCleanup(controller.close)
+        controller.set_armed(True)
+
+        def drink():
+            stamp = clock.advance(0.03)
+            tel, _ = brain.commit_scan_and_decide(
+                brain.prepare_scan(bottles(41)),
+                dict(_make_tel(hp_pct=0.60), captured_at=stamp),
+                flask_status=controller.flask_status,
+            )
+            controller.apply(tel)
+            return tel["control"]["buttons"]["life_flask"]
+
+        self.assertTrue(drink())
+        self.assertTrue(backend.rejected)
+        self.assertTrue(controller.flask_status.ready)
+        self.assertIsNone(controller.flask_status.last_press)
+        self.assertTrue(drink())
+        self.assertFalse(controller.flask_status.ready)
+        self.assertEqual(controller.flask_status.last_press, (clock(), 0.60))
+        self.assertFalse(drink())
+        clock.advance(1.0)
+        self.assertFalse(drink())
+        self.assertEqual(backend.events.count(("key", ("1", True))), 1)
 
     def test_flask_not_spent_twice_and_empty_bottle_stops_new_fights(self):
         clock = _FakeClock()

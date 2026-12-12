@@ -131,6 +131,19 @@ class QuestState:
     events: tuple[QuestEvent, ...] = ()
     plate: WorldPlate | None = None
 
+    def telemetry(self) -> dict[str, Any]:
+        """Fields shared by the replay HUD and live quest monitor."""
+        return {
+            "quest_stage": self.stage,
+            "zone_cue": self.scan.zone,
+            "quest_frame": self.frame_index,
+            "quest_cues": list(self.reliable),
+            "quest_events": [event.kind for event in self.events],
+            "stop_cue": self.stop_cue,
+            "boss_hp": self.boss_hp,
+            "plate": self.plate.kind if self.plate else None,
+        }
+
 
 def _detect_stop_and_hud(s: np.ndarray) -> tuple[str | None, bool]:
     """Classify stop cues (fade, skill tree, non-game, side panel, pause menu, NPC dialog) & overlay map."""
