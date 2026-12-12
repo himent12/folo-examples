@@ -392,6 +392,12 @@ class AreaTransitionTests(unittest.TestCase):
         self.assertEqual(combat(), "TRANSITION")
         brain.set_navigation_active(False, interrupted=True)
         brain.set_navigation_active(True)
+        for quest in (None, QuestScan(True, zone="combat")):
+            for scan in (camp.UiFrameScan(menu_open=True), camp.UiFrameScan(dialog_open=True)):
+                self.assertEqual(combat(), "TRANSITION")
+                panel = camp.PreparedScan(brain._scan_gen, scan, clock.advance(0.05), quest=quest)
+                blocked = brain.commit_scan_and_decide(panel, _make_tel())[0]
+                self.assertTrue(blocked["control"]["pause_inputs"])
         self.assertEqual(combat(), "TRANSITION")
         self.assertNotIn(combat(), ("TOWN", "TRANSITION"))
 
@@ -405,6 +411,8 @@ class AreaTransitionTests(unittest.TestCase):
         brain.apply(beach(), _make_tel())
         town = _make_mk_frame(zone="town", overlay=False)
         town[600:680, 1150:1225] = (24, 40, 172)
+        # A solid dark right half is an open inventory to the generic UI check.
+        town[130:560, 740:1230] = beach()[130:560, 740:1230]
         for frame in [_make_loading_frame()] * 3 + [beach()] + [town] * 4:
             clock.advance(0.15)
             out = brain.apply(frame, _make_tel())
@@ -434,7 +442,9 @@ class AreaTransitionTests(unittest.TestCase):
         self.assertTrue(brain.decide(_make_tel())["control"]["pause_inputs"])
         combat = _make_mk_frame(zone="combat", overlay=False)
         combat[600:680, 1150:1225] = (24, 40, 172)
-        for frame in [town] * 4 + [_make_loading_frame()] * 3 + [combat]:
+        panel = combat.copy()
+        combat[130:560, 740:1230] = beach()[130:560, 740:1230]
+        for frame in [town] * 4 + [_make_loading_frame()] * 3 + [combat, panel, panel, combat]:
             clock.advance(0.15)
             out = brain.apply(frame, _make_tel())
             self.assertTrue(out["control"]["pause_inputs"])

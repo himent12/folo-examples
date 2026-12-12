@@ -345,6 +345,17 @@ class TestPipeAndShutdownSafety(unittest.TestCase):
         self.assertIsNotNone(client.proc.poll(), "wedged child process must be terminated/killed")
 
 
+class TestTerminalCampaign(unittest.TestCase):
+    def test_only_interactive_commands_change_the_campaign_step(self):
+        runner = mock.Mock()
+        with mock.patch.object(hud_mod.sys, "stdin", io.StringIO("n\n")):
+            hud_mod._terminal_campaign(runner)
+        with mock.patch.object(hud_mod, "_terminal_key", side_effect=["", "x", "g", "n"]):
+            for _ in range(4):
+                hud_mod._terminal_campaign(runner)
+        self.assertEqual(runner.mock_calls, [mock.call.prev_macro_step(), mock.call.advance_macro_step()])
+
+
 class TestWorkerCadenceResetAndRewind(unittest.TestCase):
     def test_causal_action_preserved_when_intermediate_frames_dropped(self) -> None:
         recorded: list[dict] = []

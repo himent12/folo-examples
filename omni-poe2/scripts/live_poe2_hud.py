@@ -291,6 +291,33 @@ def run_headless(
         print(f"Saved headless live Co-Pilot HUD ({rec.frames} frames @ {out_fps} FPS) -> {args.headless_out}", flush=True)
 
 
+def _terminal_key() -> str:
+    """Read a campaign command only from the operator's interactive console."""
+    if not sys.stdin or not sys.stdin.isatty():
+        return ""
+    if sys.platform == "win32":
+        import msvcrt
+
+        if not msvcrt.kbhit():
+            return ""
+        key = msvcrt.getwch()
+        if key in ("\0", "\xe0"):
+            msvcrt.getwch()  # Discard the scan code of a function key.
+            return ""
+        return key.lower()
+    import select
+
+    return sys.stdin.readline().strip().lower() if select.select([sys.stdin], [], [], 0)[0] else ""
+
+
+def _terminal_campaign(runner: FastControlLoop) -> None:
+    key = _terminal_key()
+    if key == "n":
+        runner.advance_macro_step()
+    elif key == "g":
+        runner.prev_macro_step()
+
+
 def run_no_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
     """Ultra-low-latency 60+ Hz headless terminal control loop (zero Pillow/Tkinter overhead)."""
     enable_dpi_awareness()
@@ -315,11 +342,15 @@ def run_no_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
         f"(F8=Arm/Disarm, F9/Esc=Kill, Ctrl+C=Quit)",
         flush=True,
     )
+    if macro is not None and sys.stdin and sys.stdin.isatty():
+        print("In this terminal, N advances a step and G goes back." + ("" if sys.platform == "win32" else " Press Enter to confirm."), flush=True)
     last_print = 0.0
     try:
         while True:
             # Poll global F8/F9/Esc at ~40 Hz on the main thread even if RPC is temporarily blocked.
             controller.poll_global_hotkeys()
+            if macro is not None:
+                _terminal_campaign(runner)
             _, tel, _, _, err, hz, note, eof = runner.snapshot()
             now = time.monotonic()
             if eof:

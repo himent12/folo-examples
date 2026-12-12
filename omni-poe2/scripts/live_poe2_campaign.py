@@ -506,6 +506,10 @@ class CampaignMacroBrain:
                 self._map_memory = None
                 self._quest_observer.reset()
                 self._quest = None
+            elif (scan.menu_open or scan.dialog_open) and not (pending.quest and pending.quest.stop_cue):
+                # A panel can leave the skill bar visible even when the area is obscured.
+                self._quest_observer.interrupt()
+                self._quest = None
             elif pending.quest is not None:
                 self._quest = self._arrival.observe(self._quest_observer, pending.quest, pending.time)
                 if self._quest.stop_cue in ("loading", "confirm_area", "town"):

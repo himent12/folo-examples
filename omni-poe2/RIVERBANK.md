@@ -78,6 +78,8 @@ the macro. Press N to advance one campaign step. To replay Riverbank after
 reaching town, press G and return to Riverbank manually. This also works with
 OCR off. Inputs stay paused until two consecutive readings show a
 combat HUD. The HUD alone cannot identify which combat area you entered.
+With `--no-gui`, focus the interactive terminal to use N and G. On non-Windows
+terminals, press Enter after the letter. Redirected input cannot change steps.
 
 ## Return along a route
 
