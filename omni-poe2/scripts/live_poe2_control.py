@@ -707,12 +707,17 @@ class DesktopController:
 
             kb = self.cfg.keybinds
             release_ok = True
+            direction_ok = True
             # Continuous held binds (`WASD` movement or click-to-move, plus primary/secondary attack).
             if self.cfg.move_style == "wasd":
                 for slot in ("move_w", "move_a", "move_s", "move_d"):
                     want_s = _strict_bool(buttons.get(slot), False)
-                    if not self._set_bind(kb.get(slot, ""), want_s) and not want_s:
-                        release_ok = False
+                    key = kb.get(slot, "")
+                    if not self._set_bind(key, want_s) or (want_s and not key.strip()):
+                        if want_s:
+                            direction_ok = False
+                        else:
+                            release_ok = False
                 w_pri = _strict_bool(buttons.get("primary_attack"), False)
                 w_sec = _strict_bool(buttons.get("secondary_skill"), False)
                 if (w_pri or w_sec) and ctrl.get("cursor_mode") in ("melee_target", "nav_plate"):
@@ -747,7 +752,7 @@ class DesktopController:
                 bind_val = kb.get(slot, "")
                 want = _strict_bool(buttons.get(slot), False)
                 last_t = self._last_trigger.get(slot)
-                if slot == "dodge_roll" and not release_ok:
+                if slot == "dodge_roll" and not (release_ok and direction_ok):
                     want = False
                 if now < self._tap_until.get(slot, -math.inf):
                     continue

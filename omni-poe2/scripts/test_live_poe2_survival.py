@@ -108,14 +108,20 @@ class SurvivalTests(unittest.TestCase):
         self.addCleanup(controller.close)
         controller.set_armed(True)
 
-        def tick(hp, delay=0.2):
+        def tick(hp, delay=0.2, *, map_lost=False):
             stamp = clock.advance(delay)
+            pending = brain.prepare_scan(bottles(41))
+            if map_lost:
+                pending = replace(pending, route=None)
             tel, _ = brain.commit_scan_and_decide(
-                brain.prepare_scan(bottles(41)),
+                pending,
                 dict(_make_tel(hp_pct=hp), captured_at=stamp),
                 tap_status=controller.tap_status,
             )
             controller.apply(tel)
+            if map_lost:
+                self.assertEqual(tel["macro"]["state"], "MAP WAIT")
+                self.assertTrue(tel["control"]["pause_inputs"])
             return tel["control"]["buttons"]["life_flask"]
 
         self.assertTrue(tick(0.14))
@@ -124,6 +130,9 @@ class SurvivalTests(unittest.TestCase):
         self.assertIsNone(controller.tap_status.last_flask)
         self.assertFalse(controller.tap_status.flask_ready)
         self.assertTrue(tick(0.50, 1.0))
+        self.assertFalse(tick(0.50))  # Acknowledged by the planner.
+        self.assertFalse(tick(0.50, map_lost=True))
+        self.assertTrue(tick(0.55, 1.0))
         self.assertFalse(tick(0.90))
         brain.set_navigation_active(False)
         brain.set_navigation_active(True)
@@ -134,7 +143,7 @@ class SurvivalTests(unittest.TestCase):
         controller.set_armed(True)
         self.assertIsNone(controller.tap_status.last_flask)
         self.assertFalse(controller.tap_status.flask_ready)
-        self.assertEqual(backend.events.count(("key", ("1", True))), 3)
+        self.assertEqual(backend.events.count(("key", ("1", True))), 4)
 
     def test_failed_press_does_not_consume_dose_or_cooldown(self):
         from live_poe2_control import ControllerConfig, DesktopController

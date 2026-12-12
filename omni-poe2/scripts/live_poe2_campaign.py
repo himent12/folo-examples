@@ -514,7 +514,6 @@ class CampaignMacroBrain:
                 self._thunder.cancel()
                 self._travel_sample = None
                 self._survival = Survival()
-                self._flask.reset(float(self._clock()))
                 if not town_reading:
                     # Invalidate background work from before the menu, transition or death.
                     self._scan_gen += 1
@@ -618,6 +617,8 @@ class CampaignMacroBrain:
             out = dict(tel)
             if ctrl_out is not None:
                 self._timing.bind(ctrl_out)
+                if ctrl_out.get("pause_inputs"):
+                    self._flask.reset(now)
                 out["control"] = ctrl_out
             if force_valid:
                 out["recommendation_valid"] = True
