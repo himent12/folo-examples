@@ -24,6 +24,27 @@ def _map(dx: float, dy: float) -> MinimapAnalysis:
 
 
 class TestRiverbank(unittest.TestCase):
+    def test_zone_votes_cannot_span_a_capture_interruption(self):
+        clock = _FakeClock()
+        brain = CampaignMacroBrain(step_id="a1_riverbank", enable_ocr=True, clock=clock)
+
+        def read_zone():
+            scan = PreparedScan(
+                brain._scan_gen, UiFrameScan(zone_ocr="Clearfell"), clock.advance(0.2), gray=np.zeros((8, 8))
+            )
+            return brain.commit_scan_and_decide(scan, _make_tel())[1]
+
+        self.assertIsNone(read_zone())
+        self.assertEqual(brain._ocr_cand_hits, 1)
+        brain._ocr_pending = (brain._scan_gen, "Clearfell")
+        brain.set_navigation_active(False)
+        self.assertIsNone(brain._ocr_pending)
+        brain.set_navigation_active(True)
+        self.assertIsNone(read_zone())
+        self.assertEqual(brain.current_step.id, "a1_riverbank")
+        self.assertIsNotNone(read_zone())
+        self.assertEqual(brain.current_step.id, "a1_clearfell")
+
     def test_one_scan_is_one_vote_even_at_high_fps(self) -> None:
         nav = RouteNavigator((0.0, -1.0), False)
         for i in range(60):
@@ -177,6 +198,20 @@ class TestCursorMovement(unittest.TestCase):
         roll = events.index(("key", ("space", True)))
         for prior in (("key", ("d", False)), ("key", ("a", True)), ("mouse", ("LMB", False))):
             self.assertLess(events.index(prior), roll)
+
+    def test_click_to_move_waits_for_lmb_before_spending_a_roll(self):
+        config = ControllerConfig(enable_control=True, move_style="click")
+        controller = DesktopController(config, backend=self.backend, clock=self.clock)
+        self.addCleanup(controller.close)
+        controller.set_armed(True)
+        dodge = _make_tel(control={"buttons": {"move_a": True, "dodge_roll": True}})
+        with mock.patch.object(self.backend, "mouse_button", return_value=False):
+            controller.apply(dodge)
+        self.assertNotIn(("key", ("space", True)), self.backend.events)
+        self.clock.advance(0.04)
+        controller.apply(dodge)
+        events = self.backend.events
+        self.assertLess(events.index(("mouse", ("LMB", True))), events.index(("key", ("space", True))))
 
     def test_failed_release_does_not_commit_an_uncertain_roll(self) -> None:
         self.controller.apply(_make_tel())

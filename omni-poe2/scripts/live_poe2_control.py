@@ -736,7 +736,11 @@ class DesktopController:
                 moving = any(_strict_bool(buttons.get(s), False) for s in ("move_w", "move_a", "move_s", "move_d"))
                 w_pri = moving or _strict_bool(buttons.get("primary_attack"), False)
                 w_sec = _strict_bool(buttons.get("secondary_skill"), False)
-                if not self._set_bind(kb.get("primary_attack", "LMB"), w_pri) and not w_pri:
+                primary = kb.get("primary_attack", "LMB")
+                pressed = self._set_bind(primary, w_pri)
+                if moving:
+                    direction_ok = pressed and bool(primary.strip())
+                elif not w_pri and not pressed:
                     release_ok = False
                 if not self._set_bind(kb.get("secondary_skill", "RMB"), w_sec) and not w_sec:
                     release_ok = False

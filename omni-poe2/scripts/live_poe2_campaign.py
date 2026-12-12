@@ -159,9 +159,15 @@ class CampaignMacroBrain:
         with self._lock:
             return self._macro_state if self._enabled else "OFF"
 
-    def _clear_transient_state_locked(self, *, bump_scan_gen: bool = True, clear_scan: bool = True) -> None:
-        if bump_scan_gen:
-            self._scan_gen += 1
+    def _invalidate_scans_locked(self) -> None:
+        """A zone change requires consecutive readings from one uninterrupted capture."""
+        self._scan_gen += 1
+        self._ocr_cand_id = None
+        self._ocr_cand_hits = 0
+        self._ocr_pending = None
+
+    def _clear_transient_state_locked(self, *, clear_scan: bool = True) -> None:
+        self._invalidate_scans_locked()
         if clear_scan:
             self._last_scan_t = -1e9
             self._last_scan = UiFrameScan()
@@ -182,9 +188,6 @@ class CampaignMacroBrain:
         self._respawn_primed = False
         self._active_loot_key = None
         self._loot_blacklist.clear()
-        self._ocr_cand_id = None
-        self._ocr_cand_hits = 0
-        self._ocr_pending = None
 
     def _reset_navigation(self) -> None:
         step = self._steps[self._idx]
@@ -203,7 +206,7 @@ class CampaignMacroBrain:
                 self._survival = Survival()
                 self._flask.reset(float(self._clock()))
                 self._plates.reset()
-                self._scan_gen += 1
+                self._invalidate_scans_locked()
                 if not self._nav.blocked or disarmed:
                     self._reset_navigation()
                     self._last_scan_t = -1e9
@@ -228,7 +231,7 @@ class CampaignMacroBrain:
         with self._lock:
             want = bool(on)
             if not want or want != self._enabled:
-                self._clear_transient_state_locked(bump_scan_gen=True, clear_scan=True)
+                self._clear_transient_state_locked()
             self._enabled = want
             return self._enabled
 
@@ -248,7 +251,7 @@ class CampaignMacroBrain:
                 self._idx += 1
             self._furthest_idx = self._idx
             nxt = self._steps[self._idx]
-            self._clear_transient_state_locked(bump_scan_gen=True, clear_scan=True)
+            self._clear_transient_state_locked()
             snap = self._next_save_snapshot_locked(nxt.id)
         if persist:
             self.persist_progress(*snap)
@@ -261,7 +264,7 @@ class CampaignMacroBrain:
                 self._idx -= 1
             self._furthest_idx = self._idx
             cur = self._steps[self._idx]
-            self._clear_transient_state_locked(bump_scan_gen=True, clear_scan=True)
+            self._clear_transient_state_locked()
             snap = self._next_save_snapshot_locked(cur.id)
         if persist:
             self.persist_progress(*snap)
@@ -271,7 +274,7 @@ class CampaignMacroBrain:
         """Clear transient navigation timers (e.g. on `[Space]` reset, `[P]` pause, or video rewind)."""
         with self._lock:
             self._last_combat_t = -1e9
-            self._clear_transient_state_locked(bump_scan_gen=True, clear_scan=True)
+            self._clear_transient_state_locked()
 
     def format_objective_note(self) -> str:
         """Concise one-line HUD summary of the active campaign milestone & permanent reward."""
@@ -469,7 +472,7 @@ class CampaignMacroBrain:
                     if advancing_high_water:
                         self._furthest_idx = m_idx
                     nxt = self._steps[self._idx]
-                    self._clear_transient_state_locked(bump_scan_gen=False, clear_scan=False)
+                    self._clear_transient_state_locked(clear_scan=False)
                     if advancing_high_water:
                         return self._next_save_snapshot_locked(nxt.id)
         else:
@@ -516,11 +519,8 @@ class CampaignMacroBrain:
                 self._survival = Survival()
                 if not town_reading:
                     # Invalidate background work from before the menu, transition or death.
-                    self._scan_gen += 1
+                    self._invalidate_scans_locked()
                     self._last_scan_t = -1e9
-                    self._ocr_cand_id = None
-                    self._ocr_cand_hits = 0
-                    self._ocr_pending = None
                     return None
             else:
                 self._map_memory = pending.route
