@@ -41,6 +41,8 @@ class WindowStreamTests(unittest.TestCase):
         self.assertEqual(self.src.read_frame().getpixel((1, 1)), (17, 0, 0))
         self.factory.assert_called_once_with(window_hwnd=42, cursor_capture=False)
         self.assertEqual(self.src.last_captured_at, 10)
+        self.assertFalse(self.src.last_rgb.flags.writeable)
+        self.assertEqual(tuple(self.src.last_rgb[1, 1]), (17, 0, 0))
         self.assertIsNone(self.src._latest)
         self.emit(9, 33)
         self.emit(11, 33)
@@ -48,6 +50,7 @@ class WindowStreamTests(unittest.TestCase):
         self.emit(10.04, 23)
         self.clock.return_value = 10.22
         self.assertIsNone(self.src.read_frame())
+        self.assertIsNone(self.src.last_rgb)
         self.assertIsNone(self.src.target_hwnd)
 
     def test_never_send_coordinates_to_another_window_or_mismatched_rect(self) -> None:

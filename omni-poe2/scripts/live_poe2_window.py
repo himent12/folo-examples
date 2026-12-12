@@ -6,6 +6,7 @@ import threading
 import time
 from typing import Any
 
+import numpy as np
 from PIL import Image
 
 from live_poe2_capture import HUD_H, HUD_W, enable_dpi_awareness, find_window_client_rect_with_hwnd
@@ -29,7 +30,8 @@ class WindowFrameStream:
         self._control = None
         self._hwnd: int | None = None
         self._lock = threading.Condition()
-        self._latest: tuple[float, int, int, Image.Image] | None = None
+        self._latest: tuple[float, int, int, np.ndarray] | None = None
+        self.last_rgb: np.ndarray | None = None
         self._closed = False
         self.target_hwnd: int | None = None
         self.last_captured_at: float | None = None
@@ -53,10 +55,11 @@ class WindowFrameStream:
             if factor >= 2:
                 pixels = cv.resize(pixels, (w // factor, h // factor), interpolation=cv.INTER_AREA)
             # The mapped BGRA buffer is only borrowed for the duration of this callback.
-            image = Image.fromarray(cv.cvtColor(pixels, cv.COLOR_BGRA2RGB))
+            rgb = cv.cvtColor(pixels, cv.COLOR_BGRA2RGB)
+            rgb.setflags(write=False)
             with self._lock:
                 if not self._closed:
-                    self._latest = stamp, w, h, image
+                    self._latest = stamp, w, h, rgb
                     self._lock.notify()
 
         @stream.event
@@ -73,7 +76,7 @@ class WindowFrameStream:
 
     def read_frame(self) -> Image.Image | None:
         """Consume a frame once. Missing, decorated, changed or frozen windows release inputs."""
-        self.target_hwnd = self.last_captured_at = None
+        self.target_hwnd = self.last_captured_at = self.last_rgb = None
         found = find_window_client_rect_with_hwnd(self.window)
         if found is None:
             self.status_note = "Waiting for game window"
@@ -89,14 +92,16 @@ class WindowFrameStream:
         if item is None or not 0 <= time.perf_counter() - item[0] <= 0.15:
             self.status_note = "Waiting for a fresh window frame · try a 60 FPS foreground cap"
             return None
-        stamp, w, h, image = item
+        stamp, w, h, rgb = item
         if (w, h) != (x1 - x0, y1 - y0):
             self.status_note = "Native capture needs borderless windowed mode"
             return None
         self.target_hwnd = hwnd
         self.last_captured_at = stamp
         self.status_note = f"Window capture · {w}x{h}"
-        return image
+        # The control loop and model worker share this owned, immutable RGB buffer.
+        self.last_rgb = rgb
+        return Image.fromarray(rgb)
 
     def close(self) -> None:
         """Stop capture without holding a lock required by the frame callback."""
