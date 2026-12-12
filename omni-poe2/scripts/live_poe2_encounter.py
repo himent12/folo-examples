@@ -698,8 +698,12 @@ def observe(
     # A large dying minion can outrank the actual boss. Filter before ranking,
     # even for earlier kills. A live bar or outline reopens the spot.
     def exclude_body(xy: Vec) -> bool:
+        # Within reach, also check the surrounding death animation before
+        # selecting a body. Farther out only an overlapping grave bars
+        # pursuit. An adjacent stationary boss can still be approached.
+        radius = 0.18 if _distance(xy, hero, aspect) <= 0.19 else 0.095
         return unoccupied_kill(xy) or (
-            history.grave_age(xy, aspect) < 6.0 and history.rigid(xy, aspect, stale=False)
+            history.grave_age(xy, aspect, radius) < 6.0 and history.rigid(xy, aspect, stale=False)
         )
 
     body = (
@@ -775,7 +779,8 @@ def observe(
     def near_kill(xy: Vec) -> bool:
         # Even during recovery a distant, unrelated enemy can be idle.
         return xy != body and (
-            (recovering and _distance(xy, hero, aspect) <= 0.19) or history.grave_age(xy, aspect, 0.18) < 6.0
+            (recovering and not boss_active and _distance(xy, hero, aspect) <= 0.19)
+            or history.grave_age(xy, aspect, 0.18) < 6.0
         )
 
     candidates = [t for t in candidates if _distance(t.xy, hero, aspect) <= 0.52]
@@ -838,7 +843,6 @@ def observe(
     rigid = bool(
         target
         and target.source == "FOLO"
-        and target.xy != body
         and _distance(target.xy, hero, aspect) <= 0.19
         # Current post-kill candidates already passed the check before ranking.
         and (seen < now or not history.kills or not near_kill(target.xy))

@@ -347,6 +347,25 @@ class RigidityTests(unittest.TestCase):
         self.assertFalse(e.pack)
         self.assertIsNone(melee_command(e, e.time, (0.5, 0.45), None))
 
+    def test_large_static_box_cannot_start_a_swing_or_hide_a_second_boss_box(self):
+        from live_poe2_encounter import observe
+
+        frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 2, 0), 2, 1)
+        rgb = np.repeat(frame[:, :, None], 3, axis=2)
+        corpse = {"class_id": 1, "cx": 0.58, "cy": 0.45, "score": 0.98, "h": 0.23, "w": 0.13}
+        boss = dict(corpse, cx=0.42, cy=0.38, score=0.87)
+        prior = observe(rgb, [], 0, None, boss_active=True)
+        prior = observe(rgb, [], 0.14, prior, boss_active=True)
+        alone = observe(rgb, [corpse], 0.28, prior, boss_active=True)
+        self.assertIsNone(melee_command(alone, alone.time, (0.5, 0.45), None))
+        history = replace(prior.history, kills=(((0.66, 0.45), 0.14),))
+        prior = replace(prior, history=history, fallen=(0.66, 0.45), last_kill=0.14)
+        both = observe(rgb, [corpse, boss], 0.28, prior, boss_active=True)
+        self.assertEqual(both.miller_xy, (0.42, 0.38))
+        self.assertFalse(any(t.xy == (0.58, 0.45) for t in both.pack))
+        # Neither of two static shapes proves an enemy is alive.
+        self.assertIsNone(melee_command(both, both.time, (0.5, 0.45), None))
+
     def test_reject_fallen_before_ranking_boss_candidates(self):
         from live_poe2_encounter import observe
 
