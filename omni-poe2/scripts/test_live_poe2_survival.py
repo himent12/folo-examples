@@ -147,6 +147,13 @@ class SurvivalTests(unittest.TestCase):
         self.assertTrue(tick(0.14))
         brain.reset_runtime()  # Pause before the next tick can acknowledge this dose.
         controller.release_all()
+        self.assertEqual(controller.tap_status.last_flask_at, clock())
+        resumed = replace(controller.tap_status, flask_ready=True)
+        arena = Encounter(
+            clock() + 1, np.zeros((1, 1)), (), None, clock() + 1, 16 / 9, boss_active=True, flask=0.60
+        )
+        self.assertFalse(FlaskPlan().request(0.48, arena, clock() + 1, resumed))
+        self.assertTrue(FlaskPlan().request(0.48, arena, clock() + 2.7, resumed))
         self.assertIsNone(controller.tap_status.last_flask)
         self.assertFalse(controller.tap_status.flask_ready)
         self.assertTrue(tick(0.50, 1.0))

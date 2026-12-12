@@ -227,6 +227,12 @@ class TestLivePoe2Zone(unittest.TestCase):
             ne[4:18, 540:740:2] = (155, 120, 52)
             self.assertIsNone(scan_zone(ne).boss_hp, msg=f"False boss on normal enemy mk={mk}")
 
+    def test_controller_combat_survives_a_bright_lower_right_plate(self):
+        f = _make_ctl_frame(zone="combat")
+        f[619:621, 955:1120] = 242
+        f[638:657, 1026:1048:2] = 155
+        self.assertEqual(scan_zone(f).zone, "combat")
+
     def test_boss_hp_falls_back_when_layout_misclassified(self) -> None:
         # Compact MK boss bar with a bottom-center toast banner spoofing ctl layout.
         for hp in (0.0, 0.32, 0.405, 0.52, 0.59, 0.97):

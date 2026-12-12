@@ -222,8 +222,7 @@ def scan_zone(rgb_uint8: np.ndarray) -> ZoneCue:
     ctl_e = _h_edge(rgb, 0.880, 0.915, 0.330, 0.640, sx)
     mk_e = _h_edge(rgb, 0.870, 0.905, 0.725, 0.820, 2 if rgb.shape[1] >= 1000 else 1)
     layout = "ctl" if (ctl_e >= 16.0 and ctl_e > mk_e) else ("mk" if mk_e >= 22.0 else "other")
-    # A transient notification above the XP bar can mimic controller skills.
-    if _h_edge(rgb, 0.856, 0.888, 0.768, 0.864) > max(38.0, 1.3 * mk_e, ctl_e):
+    if layout != "ctl" and _h_edge(rgb, 0.856, 0.888, 0.768, 0.864) > max(38.0, 1.3 * mk_e):
         layout = "small"
     sk = _detect_skill_mode(rgb, layout)
     hdr = _detect_zone_header(rgb, layout, mblu) if layout != "small" else "unknown"

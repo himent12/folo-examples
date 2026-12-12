@@ -172,7 +172,7 @@ class MillerTests(unittest.TestCase):
         self.assertFalse(step(0.89).roll)
         self.assertIsNone(step(1.23, blocked=True))
         self.assertIsNone(step(1.25, age=0.18))
-        self.assertTrue(step(1.27).roll)
+        self.assertTrue(step(1.27, 0.40).roll)
         self.assertTrue(step(1.32).roll)
         self.assertFalse(step(1.35, 1.33).roll)
         self.assertTrue(guard.can_wind_up(1.7))
@@ -198,6 +198,9 @@ class MillerTests(unittest.TestCase):
         self.assertTrue(move.boss and move.roll)
         scene = replace(scene, time=1.7, seen=1.7)
         self.assertFalse(guard.update(1.7, 0.8, scene, lanes, (1, 0)).roll)
+        # A later confirmed escape has a different heading. Do not resume the old sidestep.
+        scene = replace(scene, time=6.65, seen=6.65, miller_xy=None)
+        self.assertIsNone(guard.update(6.65, 0.8, scene, lanes, (1, 0), tap_status=TapStatus(True, None, 6.60)))
 
     def test_moving_strike_respects_clearance_and_body_evidence(self):
         lanes = MapRoute((1, 0), None, np.zeros((1, 1)), (), None, (8,) * 8)
@@ -212,6 +215,25 @@ class MillerTests(unittest.TestCase):
         )
         self.assertIsNone(melee_command(replace(scene, rigid=True), 0, hero, lanes))
         self.assertFalse(melee_command(replace(scene, miller_xy=None), 0, hero, lanes)[3])
+
+    def test_centered_warning_reacquires_a_bearing_without_restarting_the_timer(self):
+        guard = Survival()
+        lanes = MapRoute((1, 0), None, np.zeros((1, 1)), (), None, (8,) * 8)
+        scene = Encounter(0, lanes.walls, (), None, 0, 16 / 9, boss_active=True, boss_flash=(0.50, 0.405))
+        self.assertIsNone(guard.update(0, 0.8, scene, lanes, (1, 0)))
+        scene = replace(scene, time=0.25, boss_flash=(0.60, 0.405))
+        self.assertFalse(guard.update(0.25, 0.8, scene, lanes, (1, 0)).roll)
+        scene = replace(scene, time=1.28, boss_flash=None)
+        self.assertTrue(guard.update(1.28, 0.8, scene, lanes, (1, 0)).roll)
+
+    def test_circle_sends_the_checked_wasd_lane(self):
+        from live_poe2_miller import circle
+        from live_poe2_navigation import make_nav_control
+
+        route = MapRoute((1, 0), None, np.zeros((1, 1)), (), None, (9, 1, 1, 1, 1, 1, 1, 1))
+        dx, dy = circle((0.56, 0.351), (0.50, 0.46), 16 / 9, route)
+        keys = make_nav_control(dx=dx, dy=dy, cursor_mode="melee_target")["buttons"]
+        self.assertEqual([k for k, v in keys.items() if v], ["move_d"])
 
     def test_warnings_cross_the_attack_and_respect_walls_and_cooldown(self):
         guard = Survival()

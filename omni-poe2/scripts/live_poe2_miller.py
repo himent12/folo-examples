@@ -79,9 +79,11 @@ def circle(body: Vec, hero: Vec, aspect: float, route: MapRoute) -> Vec:
     if math.hypot(dx, dy) < 0.025:
         return 0.0, 0.0
     for sign in (1, -1):
-        lane = (0.63 * dx - sign * dy, 0.63 * dy + sign * dx)
-        if clearance_in(route, lane) >= 3:
-            return lane
+        # Send the same discrete WASD lane that the map checked.
+        angle = math.atan2(0.63 * dy + sign * dx, 0.63 * dx - sign * dy)
+        lane = round(angle * 4 / math.pi) % 8
+        if route.clearance[lane] >= 3:
+            return math.cos(lane * math.pi / 4), math.sin(lane * math.pi / 4)
     return 0.0, 0.0
 
 
@@ -104,6 +106,8 @@ class MillerDodge:
             return None
         if self.side is None or clearance_in(route, self.side) < 3:
             self.side = sidestep(warning, route.clearance, heading, boss=True)
+            if self.side is None and body:
+                self.side = sidestep((body[0], body[1] - 0.055), route.clearance, heading, boss=True)
             self.turned = now
         if self.side is None:
             return None
@@ -117,7 +121,7 @@ class MillerDodge:
         if clearance_in(route, self.side) < 3:
             return None
         due = self.delay <= age <= self.delay + 0.24 and now - last_roll > 0.61
-        return self.side, due and last_roll < self.flash_at + 0.38
+        return self.side, due and last_roll < self.flash_at + self.delay
 
     def update(
         self,
@@ -141,10 +145,14 @@ class MillerDodge:
             x, y = body or (self.warning[0], self.warning[1] + 0.055)
             # A charge from a distance arrives sooner than a close slam.
             self.delay = 1.225 if math.hypot((x - 0.50) * scene.aspect, y - 0.46) < 0.39 else 0.80
+        elif scene.boss_flash and self.side is None:
+            # An initial warning directly over the player has no bearing.
+            # Keep the original deadline while acquiring a usable direction.
+            self.warning = scene.boss_flash
         age = now - self.flash_at
         distance = math.hypot((body[0] - 0.50) * scene.aspect, body[1] - 0.46) if body else math.inf
         if age < (1.65 if self.delay > 1.0 else 1.36):
-            if age < 0.46 and distance < 0.205 and hp > 0.32 and self.delay > 1.0:
+            if age < 0.46 and distance < 0.205 and hp >= 0.40 and self.delay > 1.0:
                 return None
             return self._cross(now, body, route, heading, last_roll, scene.aspect)
 
@@ -152,7 +160,7 @@ class MillerDodge:
         # close contact. A minion or a distant boss cannot start this clock.
         if (
             self.light
-            and self.requested <= last_roll
+            and 0 <= last_roll - self.requested < 0.15
             and 0 <= now - last_roll < 0.24
             and clearance_in(route, self.light) >= 3
         ):

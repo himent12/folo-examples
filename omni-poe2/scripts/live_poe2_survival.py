@@ -52,8 +52,10 @@ class FlaskPlan:
         if boss:
             # Reserve charges for heavy hits. Allow a second confirmed
             # dose sooner if a follow-up takes life below a third.
-            last = status.last_flask if status else None
-            elapsed = now - (last[0] if last else self.simulated_at)
+            last = self.simulated_at
+            if status is not None:
+                last = status.last_flask[0] if status.last_flask else status.last_flask_at
+            elapsed = now - last
             if elapsed < (1.26 if hp < 0.29 else 2.60):
                 return False
             threshold = 0.574
@@ -374,6 +376,7 @@ class Survival:
                 and now - self._last_roll > 1.25
                 and not scene.windup
                 and not scene.boss_flash
+                and now - self._miller.flash_at >= 1.65
                 and not scene.dodge_prompt
             ):
                 direction = _pack_exit(scene, route)
