@@ -111,23 +111,40 @@ def _warmth(rgb, x, y):
 
 
 def _approaching(sparks, shift, dt, angle, radius, tip):
-    """Check that the tip and the centre both approach the hero after removing camera motion."""
-    closing = False
-    near = math.hypot(*tip)
+    """Match one predecessor before measuring closing speed or rejecting an outgoing streak."""
+    # A volley can put several sparks on the same bearing. Match the centre
+    # and the near tip together after taking out camera motion. Coordinate
+    # tie-breaks make the result independent of connected component order.
+    cx, cy = radius * math.cos(angle), radius * math.sin(angle)
+    best = None
     for x, y, tx, ty in sparks:
         x, tx = x + 640 * shift[0], tx + 640 * shift[0]
         y, ty = y + 360 * shift[1], ty + 360 * shift[1]
         if math.cos(angle - math.atan2(y, x)) < math.cos(0.42):
             continue
-        old_near = math.hypot(tx, ty)
-        dc, dp = math.hypot(x, y) - radius, old_near - near
-        if dc <= -8 and dp <= -4:
-            return None  # Receding streak.
         travel = math.hypot(tip[0] - tx, tip[1] - ty)
-        distance = max(dc, dp)
-        if dc >= 2 and dp >= 4 and distance >= 8 and 85 * dt <= distance <= 1250 * dt and travel >= 5:
-            closing |= (tx - tip[0]) * tx + (ty - tip[1]) * ty >= 0.55 * travel * old_near
-    return closing
+        distance = math.hypot(x - cx, y - cy)
+        if min(travel, distance) > 1250 * dt:
+            continue
+        match = (travel + distance, travel, x, y, tx, ty)
+        if best is None or match < best:
+            best = match
+    if best is None:
+        return False
+    _, travel, x, y, tx, ty = best
+    old_near = math.hypot(tx, ty)
+    dc, dp = math.hypot(x, y) - radius, old_near - math.hypot(*tip)
+    if dc <= -8 and dp <= -4:
+        return None
+    closing = max(dc, dp)
+    return (
+        dc >= 2
+        and dp >= 4
+        and closing >= 8
+        and 85 * dt <= closing <= 1250 * dt
+        and travel >= 5
+        and (tx - tip[0]) * tx + (ty - tip[1]) * ty >= 0.55 * travel * old_near
+    )
 
 
 def scan_quills(rgb: np.ndarray, now: float, previous: Quills | None, shift: Vec) -> Quills:
@@ -211,11 +228,13 @@ def scan_quills(rgb: np.ndarray, now: float, previous: Quills | None, shift: Vec
                 continue
             if miss > 28 or align < 0.85 or radius < 34 or math.hypot(cx + low * vx, cy + low * vy) < 48:
                 continue
-            head, tail = proj >= high - 0.28 * length, proj <= low + 0.28 * length
-            if _warmth(rgb, x[head], y[head]) < _warmth(rgb, x[tail], y[tail]):
-                continue
             if any(math.cos(angle - a) <= -math.cos(0.65) for _, a in exits):
                 continue
+        # A fading tail can briefly be as bright as the leading edge on a
+        # tracked ray. A clearly hotter far end contradicts an incoming match.
+        head, tail = proj >= high - 0.28 * length, proj <= low + 0.28 * length
+        if _warmth(rgb, x[head], y[head]) + (20 if tracked else 0) < _warmth(rgb, x[tail], y[tail]):
+            continue
         candidates.append((tracked, align, -radius, angle, ((cx + _HERO[0]) / 640, (cy + _HERO[1]) / 360)))
     blue = blue[-8:]
     best = max(

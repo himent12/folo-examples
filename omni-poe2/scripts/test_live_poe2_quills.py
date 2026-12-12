@@ -8,11 +8,11 @@ from dataclasses import replace
 
 import numpy as np
 from live_poe2_control import TapStatus
-from live_poe2_encounter import observe
+from live_poe2_encounter import Encounter, observe
 from live_poe2_path import MapRoute
-from live_poe2_quills import scan_quills
+from live_poe2_quills import Quills, scan_quills
 from live_poe2_survival import Survival
-from live_poe2_volley import sidestep
+from live_poe2_volley import Windup, sidestep
 
 HERO_X, HERO_Y = 320, 164
 WORK_H, WORK_W = 360, 640
@@ -171,6 +171,65 @@ class QuillRaySyntheticTests(unittest.TestCase):
         draw_blob(burn, HERO_X, HERO_Y - 8, 14, (185, 95, 20))
         st = scan_quills(burn, 0.44, st, (0.0, 0.0))
         self.assertIsNone(st.incoming)
+
+    def test_nearest_streak_wins_over_unrelated_spark_in_either_direction(self):
+        for approaching in (True, False):
+            with self.subTest(approaching=approaching):
+                before, after = dark_beach(), dark_beach()
+                if approaching:
+                    draw_quill_streak(before, (443, 164), (423, 164))
+                    draw_quill_streak(before, (362, 164), (348, 164))
+                else:
+                    draw_quill_streak(before, (368, 164), (388, 164))
+                    draw_quill_streak(before, (460, 164), (474, 164))
+                draw_quill_streak(after, (415, 164), (393, 164))
+                history = scan_quills(before, 0, None, (0, 0))
+                for sparks in (history.sparks, history.sparks[::-1]):
+                    current = scan_quills(after, 0.10, replace(history, sparks=sparks), (0, 0))
+                    self.assertEqual(current.incoming is not None, approaching)
+
+    def test_distant_spark_does_not_turn_a_hot_outgoing_tip_into_a_threat(self):
+        before, after = dark_beach(), dark_beach()
+        draw_blob(before, 500, 164, 5, (195, 92, 22))
+        draw_quill_streak(after, (375, 164), (400, 164))
+        history = scan_quills(before, 0, None, (0, 0))
+        self.assertIsNone(scan_quills(after, 0.10, history, (0, 0)).incoming)
+
+    def test_blocked_quill_can_still_evade_a_second_windup(self):
+        route = MapRoute((1, 0), None, np.zeros((1, 1)), (), None, (10, 1, 1, 1, 10, 1, 1, 1))
+        quills = Quills(1.0, (0.75, 0.46), None)
+        scene = Encounter(
+            1.0,
+            route.walls,
+            (),
+            None,
+            1.0,
+            16 / 9,
+            quills=quills,
+            windup=Windup((0.50, 0.67), 0.85, 10, 2, True),
+        )
+        step = Survival().update(1.0, 1.0, scene, route, (1, 0))
+        self.assertIsNotNone(step)
+        self.assertTrue(step.volley and step.roll)
+        self.assertGreater(step.direction[0], 0.9)
+
+    def test_only_airborne_quills_interrupt_a_checkpoint_retreat(self):
+        route = MapRoute((1, 0), None, np.zeros((1, 1)), (), None, (10,) * 8)
+        for airborne in (False, True):
+            with self.subTest(airborne=airborne):
+                guard = Survival()
+                scene = Encounter(0, route.walls, (), None, 0, 16 / 9, flask=0.0, checkpoint=(0.28, 0.49))
+                self.assertIsNone(guard.update(0, 0.50, scene, route, (1, 0)))
+                next_scan = replace(
+                    scene,
+                    time=0.15,
+                    windup=Windup((0.50, 0.67), 0, 10, 2, True),
+                    quills=Quills(0.15, (0.75, 0.46), None) if airborne else None,
+                )
+                step = guard.update(0.15, 0.50, next_scan, route, (1, 0))
+                self.assertTrue(step.roll)
+                self.assertEqual(step.checkpoint, not airborne)
+                self.assertEqual(step.volley, airborne)
 
     def test_short_streak_needs_recent_motion_evidence(self):
         seed = dark_beach()
