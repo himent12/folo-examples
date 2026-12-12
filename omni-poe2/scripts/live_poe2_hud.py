@@ -32,6 +32,7 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+from live_poe2_trail import MapTrail  # noqa: E402
 from live_poe2_window import WindowFrameStream  # noqa: E402
 from live_poe2_loop import FastControlLoop, _infer_flags_for_mode  # noqa: E402
 from live_poe2_build import (  # noqa: E402
@@ -140,6 +141,9 @@ def format_build_note(build: dict[str, Any] | None, level: int = 45) -> str:
     if not isinstance(build, dict):
         return ""
     tree = get_passive_recommendation(build, level)
+    early = build.get("starter") or {}
+    if level <= early.get("max_level", 0):
+        return f"{early['name']} L{level} · {tree}"
     name = str(build.get("name") or build.get("id") or "Build")
     return f"Build: {name} (Lv{level}) \u00b7 Tree: {tree}" if tree else f"Build: {name}"
 
@@ -450,7 +454,7 @@ def run_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
                 raw = read_clipboard_text(tk_root=root)
                 active_b = build if build is not None else get_build(None)
                 if raw and "rarity:" in raw.lower():
-                    ev_item = score_item_for_build(raw, active_b)
+                    ev_item = score_item_for_build(raw, active_b, level=args.level)
                     st["item_note"] = ev_item.summary
                 else:
                     st["item_note"] = "Hover a PoE2 item and press Ctrl+C first, then press [C] to score"
@@ -585,6 +589,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ("--tensor-cores", dict(action="store_true")),
         ("--full-encode-prior", dict(action="store_true")),
         ("--mode", dict(choices=["reflex", "hybrid", "fast", "mpc"], default=None, help="Engine mode (reflex/hybrid=60+ Hz)")),
+        ("--encounter-q", dict(type=int, choices=(0, 1, 2, 3), default=0,
+                              help="Blend 1 to 3 enemy-layout Q critics from the model folder (0 disables)")),
         ("--enemy-proposals", dict(action="store_true", help="Allow motion-confirmed weak enemy boxes on the Riverbank (requires a matching engine)")),
         ("--reflex-stride", dict(type=int, default=15, help="System-2 world-model refresh period in hybrid mode")),
         ("--horizon", dict(type=int, default=2, choices=[1, 2, 3, 4])),
@@ -605,8 +611,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ("--level", dict(type=int, default=45, help="Character level (1..100) for passive-tree guidance")),
         ("--list-builds", dict(action="store_true", help="List curated current-meta PoE2 SSF builds and exit")),
         ("--score-item", dict(type=Path, default=None, help="Score a PoE2 Ctrl+C item text file against --build and exit")),
+        ("--equipped", dict(type=Path, help="Compare --score-item with this equipped quarterstaff text (Monk Lv1–19)")),
         ("--campaign", dict(action="store_true", help="Enable two-layer Campaign Macro-Brain (navigation, loot, unstuck, respawn, Acts 1-6)")),
         ("--act", dict(type=int, default=None, help="Start/jump Campaign Macro-Brain to Act 1..6 (implies --campaign)")),
+        ("--follow-trail", dict(type=Path, help="Follow a Riverbank corner-map route (.npz)")),
+        ("--reverse-trail", dict(action="store_true", help="Return along --follow-trail in reverse order")),
         ("--campaign-step", dict(default=None, help="Start/jump Campaign Macro-Brain to a specific step id (implies --campaign)")),
         ("--campaign-state", dict(type=Path, default=None, help="Path to persist campaign progress JSON (implies --campaign)")),
         ("--campaign-ocr", dict(action="store_true", help="Enable optional non-blocking pytesseract zone-header OCR auto-advance (implies --campaign)")),
@@ -637,9 +646,29 @@ def validate_cli_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> 
             find_step_by_id(load_campaign_steps(), args.campaign_step)
         except ValueError as exc:
             ap.error(str(exc))
+    if args.reverse_trail and not args.follow_trail:
+        ap.error("--reverse-trail requires --follow-trail")
+    if args.follow_trail:
+        if args.campaign_step != "a1_riverbank" or args.build != "ice_strike_monk" or args.move_style != "wasd":
+            ap.error("--follow-trail requires --campaign-step a1_riverbank --build ice_strike_monk --move-style wasd")
+        for other in (args.campaign_state, args.headless_out, args.record):
+            if other is not None and paths_refer_to_same_file(args.follow_trail, other):
+                ap.error("--follow-trail cannot share a path with campaign state or an output")
+        try:
+            args.map_guide = MapTrail.load(args.follow_trail, reverse=args.reverse_trail)
+        except ValueError as exc:
+            ap.error(str(exc))
     c_state = getattr(args, "campaign_state", None)
     if c_state is not None and c_state.is_dir():
         ap.error(f"--campaign-state must be a file path, not a directory: {c_state}")
+    if getattr(args, "equipped", None) is not None:
+        if args.score_item is None:
+            ap.error("--equipped requires --score-item")
+        if not args.equipped.is_file():
+            ap.error(f"--equipped file not found: {args.equipped}")
+        profile = get_build(args.build).get("starter") or {}
+        if args.level > profile.get("max_level", 0):
+            ap.error("--equipped requires --build ice_strike_monk --level 1..19")
     if getattr(args, "score_item", None) is not None and not args.score_item.is_file():
         ap.error(f"--score-item file not found: {args.score_item}")
     if getattr(args, "list_builds", False) or getattr(args, "list_campaign", False) or getattr(args, "score_item", None) is not None:
@@ -658,6 +687,8 @@ def validate_cli_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> 
             args.mode = "hybrid"
         else:
             args.mode = "mpc"
+    if args.encounter_q and (args.mode == "mpc" or args.value_head):
+        ap.error("--encounter-q needs an actor-critic and reflex, hybrid or fast mode")
     if args.model_hz is None:
         args.model_hz = 60.0 if args.mode in ("reflex", "hybrid") else 4.0
     if args.mode == "hybrid" and args.reflex_stride < 2:
@@ -709,6 +740,11 @@ def main() -> None:
             b = get_build(bid)
             print(f"  {bid:24s} | {tier:15s} | {name} ({b.get('ascendancy', '')})")
             print(f"    Tree (Lv{args.level}): {get_passive_recommendation(b, args.level)}")
+            early = b.get("starter") or {}
+            if args.level <= early.get("max_level", 0):
+                print("    Starter bindings · " + " · ".join(
+                    f"{x['bind']} {x['gem']}" for x in early["skill_links"]
+                ))
         return
     if args.list_campaign:
         for st in load_campaign_steps():
@@ -720,9 +756,15 @@ def main() -> None:
         return
     if args.score_item is not None:
         b = get_build(args.build)
-        ev = score_item_for_build(args.score_item.read_text(encoding="utf-8"), b)
+        try:
+            ev = score_item_for_build(
+                args.score_item.read_text(encoding="utf-8-sig"), b, level=args.level,
+                equipped=args.equipped.read_text(encoding="utf-8-sig") if args.equipped else None,
+            )
+        except (OSError, ValueError) as exc:
+            ap.error(str(exc))
         print(ev.summary)
-        if ev.highlights:
+        if ev.highlights and args.level > (b.get("starter") or {}).get("max_level", 0):
             print("  Strengths:", ", ".join(ev.highlights))
         if ev.missing:
             print("  Missing key mods:", ", ".join(ev.missing))

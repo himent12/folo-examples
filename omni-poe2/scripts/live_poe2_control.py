@@ -279,6 +279,25 @@ class Win32SendInputBackend:
         return f8_edge, kill_active
 
 
+def _aligned_for_attack(ctrl: dict[str, Any], rect: tuple[int, int, int, int],
+                        cursor: tuple[int, int], target: tuple[int, int]) -> bool:
+    """Allow small tracking lag along a swing, while retaining precise interaction clicks."""
+    rx, ry, rw, rh = rect
+    error = math.dist(cursor, target)
+    if ctrl["cursor_mode"] == "nav_plate":
+        return error <= 0.005 * rh
+    if error <= 0.027 * rh:
+        return True
+    if error > 0.065 * rh:
+        return False
+    hx = rx + _unit(ctrl.get("hero_x"), 0.50) * (rw - 1)
+    hy = ry + _unit(ctrl.get("hero_y"), 0.46) * (rh - 1)
+    ax, ay = target[0] - hx, target[1] - hy
+    bx, by = cursor[0] - hx, cursor[1] - hy
+    a, b = math.hypot(ax, ay), math.hypot(bx, by)
+    return min(a, b) >= 0.035 * rh and ax * bx + ay * by >= 0.85 * a * b
+
+
 @dataclass
 class ControllerConfig:
     """Configuration & fail-safe thresholds for `DesktopController`."""
@@ -632,25 +651,6 @@ class DesktopController:
 
             kb = self.cfg.keybinds
             release_ok = True
-            # Edge-triggered cooldown taps (`life_flask`, `dodge_roll`, `skill_burst`).
-            for slot, cd_s in (
-                ("life_flask", self.cfg.flask_cooldown_s),
-                ("dodge_roll", self.cfg.dodge_cooldown_s),
-                ("skill_burst", self.cfg.burst_cooldown_s),
-            ):
-                bind_val = kb.get(slot, "")
-                want = _strict_bool(buttons.get(slot), False)
-                last_t = self._last_trigger.get(slot)
-                if want and (last_t is None or (now - last_t) >= cd_s):
-                    self._last_trigger[slot] = now
-                    self._tap_until[slot] = now + self.cfg.tap_duration_s
-                tap_end = self._tap_until.get(slot)
-                active_tap = tap_end is not None and now < tap_end
-                if not active_tap and not self._set_bind(bind_val, False):
-                    release_ok = False
-                elif active_tap:
-                    self._set_bind(bind_val, True)
-
             # Continuous held binds (`WASD` movement or click-to-move, plus primary/secondary attack).
             if self.cfg.move_style == "wasd":
                 for slot in ("move_w", "move_a", "move_s", "move_d"):
@@ -658,10 +658,11 @@ class DesktopController:
                     if not self._set_bind(kb.get(slot, ""), want_s) and not want_s:
                         release_ok = False
                 w_pri = _strict_bool(buttons.get("primary_attack"), False)
-                if w_pri and ctrl.get("cursor_mode") == "melee_target":
-                    # Hold off until the visible cursor actually reaches the target body.
-                    w_pri = math.dist(self._last_sent_cursor or cur_pos, (tx, ty)) <= 0.027 * rh
                 w_sec = _strict_bool(buttons.get("secondary_skill"), False)
+                if (w_pri or w_sec) and ctrl.get("cursor_mode") in ("melee_target", "nav_plate"):
+                    aligned = _aligned_for_attack(ctrl, rect, self._last_sent_cursor or cur_pos, (tx, ty))
+                    w_pri = w_pri and aligned
+                    w_sec = w_sec and aligned and ctrl["cursor_mode"] == "melee_target" and not w_pri
                 if not self._set_bind(kb.get("primary_attack", "LMB"), w_pri) and not w_pri:
                     release_ok = False
                 if not self._set_bind(kb.get("secondary_skill", "RMB"), w_sec) and not w_sec:
@@ -678,6 +679,29 @@ class DesktopController:
                     release_ok = False
                 if not self._set_bind(kb.get("secondary_skill", "RMB"), w_sec) and not w_sec:
                     release_ok = False
+
+            # The game samples the roll direction on key-down. Change WASD
+            # and release a previous attack before issuing a new roll.
+            # Edge-triggered cooldown taps (`life_flask`, `dodge_roll`, `skill_burst`).
+            for slot, cd_s in (
+                ("life_flask", self.cfg.flask_cooldown_s),
+                ("dodge_roll", self.cfg.dodge_cooldown_s),
+                ("skill_burst", self.cfg.burst_cooldown_s),
+            ):
+                bind_val = kb.get(slot, "")
+                want = _strict_bool(buttons.get(slot), False)
+                last_t = self._last_trigger.get(slot)
+                if slot == "dodge_roll" and not release_ok:
+                    want = False
+                if want and (last_t is None or (now - last_t) >= cd_s):
+                    self._last_trigger[slot] = now
+                    self._tap_until[slot] = now + self.cfg.tap_duration_s
+                tap_end = self._tap_until.get(slot)
+                active_tap = tap_end is not None and now < tap_end
+                if not active_tap and not self._set_bind(bind_val, False):
+                    release_ok = False
+                elif active_tap:
+                    self._set_bind(bind_val, True)
 
             self._status = "ARMED [F8]" if release_ok else "RELEASE RETRY"
             return self._status

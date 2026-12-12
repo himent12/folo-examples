@@ -78,6 +78,25 @@ def make_poe2_frame(
 
 
 class TestOrbAndFlowSignals(unittest.TestCase):
+    def test_healing_glow_is_above_the_current_life_surface(self) -> None:
+        # The orb brightens to show pending recovery before the liquid reaches that height.
+        for h, w in [(360, 640), (720, 1280), (1080, 1920)]:
+            rgb = np.full((h, w, 3), (24, 27, 34), np.uint8)
+            left = slice(round(w * 0.042), round(w * 0.079))
+            bottom = round(h * 0.978)
+            for life in [0.19, 0.32, 0.54, 0.77]:
+                surface = bottom - round(h * 0.158 * life)
+                rgb[round(h * 0.82):surface, left] = (74, 35, 39)
+                rgb[surface:bottom, left] = (111, 17, 28)
+                rgb[surface, left] = (165, 46, 56)
+                hp, _, visible, _ = cap.parse_poe2_hud_orbs(rgb)
+                self.assertTrue(visible)
+                self.assertAlmostEqual(hp, life, delta=0.02)
+            # A white specular reflection does not turn a full orb into a low-life event.
+            rgb[round(h * 0.82):bottom, left] = (149, 32, 35)
+            rgb[surface, left] = (244, 244, 244)
+            self.assertEqual(cap.parse_poe2_hud_orbs(rgb)[0], 1.0)
+
     def test_empty_mana_does_not_freeze_life_tracking(self) -> None:
         ext = cap.LiveSignalExtractor()
         f1 = make_poe2_frame(1.0, 0.0, bg_seed=1)
@@ -132,6 +151,25 @@ class TestOrbAndFlowSignals(unittest.TestCase):
         self.assertTrue(vis_o)
         self.assertAlmostEqual(hp_o, 0.40, delta=0.06)
         self.assertAlmostEqual(mn_o, 0.65, delta=0.08, msg="Occluded Mana orb should hold previous Mana")
+
+    def test_window_edge_alone_cannot_justify_camera_motion(self) -> None:
+        import live_poe2_encounter as encounter
+
+        a = np.zeros((720, 1280, 3), dtype=np.uint8)
+        a[64:68, 216:1064] = 100
+        b = a.copy()
+        # A moving patch outside the registration crop must not become a
+        # tracked enemy when there is no usable ground to register.
+        a[320:360, 140:172] = 40
+        b[280:320, 140:172] = 40
+        first = encounter.observe(a, [], 0.0, None)
+        self.assertIsNotNone(first)
+        crop = first.gray[16:148, 54:266]
+        self.assertIsNone(cap.unit_spectrum(crop))
+        self.assertEqual(cap.phase_correlate_numpy(crop, crop), ((0.0, 0.0), 0.0))
+        self.assertFalse(first.gray.flags.writeable)
+        second = encounter.observe(b, [], 0.14, first)
+        self.assertEqual(second.motion, ())
 
     def test_textured_to_solid_phase_correlation_yields_zero_flow(self) -> None:
         rng = np.random.default_rng(42)
@@ -259,7 +297,7 @@ class TestPipeAndShutdownSafety(unittest.TestCase):
                 if tel is not None:
                     self.assertIsNone(err)
                     self.assertIs(src_f, img)
-                    self.assertGreater(hz, 0.0)
+                    self.assertEqual(hz, 0.0, "A single publication cannot measure throughput")
                     break
                 time.sleep(0.02)
             else:
@@ -496,20 +534,26 @@ class TestWorkerCadenceResetAndRewind(unittest.TestCase):
         class FastClient:
             def infer(self, _frame, **_kw):
                 times.append(time.monotonic())
-                if len(times) >= 2:
-                    done.set()
                 return ({"tick_idx": len(times) - 1}, None)
 
             def reset(self):
                 return {"ok": True}
 
-        worker = hud_mod.AsyncInferenceWorker(FastClient(), model_hz=8.0)  # 0.125s cadence
+        first = threading.Event()
+
+        def published(tel):
+            (first if tel["tick_idx"] == 0 else done).set()
+
+        worker = hud_mod.AsyncInferenceWorker(FastClient(), model_hz=8.0, on_result=published)
         try:
             f = Image.fromarray(make_poe2_frame(0.8, 0.8, bg_seed=21))
             worker.submit({"frame_pil": f})
-            time.sleep(0.02)
+            self.assertTrue(first.wait(timeout=2.0))
+            self.assertEqual(worker.snapshot()[-1], 0.0)
             worker.submit({"frame_pil": f})
             self.assertTrue(done.wait(timeout=2.0))
+            self.assertGreater(worker.snapshot()[-1], 0.0)
+            self.assertLess(worker.snapshot()[-1], 12.0, "HUD must report completions including throttle time")
             self.assertGreaterEqual(times[1] - times[0], 0.10, "worker must honor --model-hz minimum interval")
         finally:
             worker.stop(join_timeout=1.0)
@@ -602,6 +646,12 @@ class TestHudInvalidBranchesAndCliWin32(unittest.TestCase):
         with mock.patch.dict("os.environ", {"CARGO_TARGET_DIR": str(Path(__file__).resolve().parent / "_nonexistent_target_dir")}):
             with mock.patch.object(Path, "is_file", return_value=False):
                 cmd = hud_mod.resolve_engine_cmd(args)
+        self.assertNotIn("--encounter-q", cmd)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            hud_mod.validate_cli_args(ap, ap.parse_args(["--mode", "mpc", "--encounter-q", "1"]))
+        q_args = hud_mod.validate_cli_args(ap, ap.parse_args(["--mode", "hybrid", "--encounter-q", "3"]))
+        q_cmd = hud_mod.resolve_engine_cmd(q_args)
+        self.assertEqual(q_cmd[q_cmd.index("--encounter-q") + 1], "3")
         self.assertIn("--manifest-path", cmd)
         mp = Path(cmd[cmd.index("--manifest-path") + 1])
         self.assertEqual(mp.name, "Cargo.toml")

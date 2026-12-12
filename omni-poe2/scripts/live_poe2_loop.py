@@ -191,13 +191,15 @@ class FastControlLoop:
         src = None
         ext = LiveSignalExtractor()
         prev_loop = ema_dt = 0.0
+        next_tick = 0.0
         was_paused = False
         last_video_frame: Any = None
         try:
             try:
                 src = self._source_factory()
                 if self._macro is not None and self._macro.starter_monk and not isinstance(src, VideoFrameSource):
-                    self._async = AsyncInferenceWorker(self._client, model_hz=30.0)
+                    # The capture loop already paces submissions. Always take its newest pending frame.
+                    self._async = AsyncInferenceWorker(self._client, model_hz=0.0)
                 model_context = None
             except Exception as exc:
                 msg = f"Capture init failed: {exc}"
@@ -293,7 +295,9 @@ class FastControlLoop:
                         self._status_note = note
 
                 try:
-                    fr_rgb = np.asarray(fr, dtype=np.uint8)
+                    fr_rgb = getattr(src, "last_rgb", None) if isinstance(src, WindowFrameStream) else None
+                    if fr_rgb is None:
+                        fr_rgb = np.asarray(fr, dtype=np.uint8)
                     if self._async is not None:
                         # The worker derives action and flow from consecutive dispatched frames.
                         hp, mana = ext.read_orbs(fr_rgb)
@@ -320,6 +324,7 @@ class FastControlLoop:
                                 self._async.request_reset()
                             model_context = context
                         active = self._macro.enabled and self._macro.current_step.id == "a1_riverbank"
+                        infer_kw["frame_rgb"] = fr_rgb
                         tel, imag = _fresh_model(self._async, fr, infer_kw, captured_at, active)
                     else:
                         tel, imag = self._client.infer(fr, **infer_kw)
@@ -370,7 +375,11 @@ class FastControlLoop:
                     time.sleep(0.02)
 
                 if self._min_dt > 0.0:
-                    rem = self._min_dt - (time.perf_counter() - t_loop)
+                    # Keep a fixed cadence through short scans. Drop missed periods after a long stall.
+                    if next_tick <= 0.0 or t_loop - next_tick >= self._min_dt:
+                        next_tick = t_loop
+                    next_tick += self._min_dt
+                    rem = next_tick - time.perf_counter()
                     if rem > 0.0005:
                         time.sleep(rem)
         finally:

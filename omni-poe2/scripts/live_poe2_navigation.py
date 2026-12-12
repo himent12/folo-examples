@@ -13,6 +13,7 @@ from PIL import Image
 from live_poe2_capture import estimate_camera_flow
 from live_poe2_encounter import Encounter
 from live_poe2_path import MapRoute, clearance_in, open_detour
+from live_poe2_quest import QuestScan
 from live_poe2_vision_ui import MinimapAnalysis, UiFrameScan
 
 Vec = tuple[float, float]
@@ -102,6 +103,7 @@ class PreparedScan:
     shift: Vec | None = None
     route: MapRoute | None = None
     encounter: Encounter | None = None
+    quest: QuestScan | None = None
 
 
 def measure_travel(frame: Image.Image | np.ndarray, previous: PreparedScan | None, now: float) -> tuple[np.ndarray, Vec | None]:
@@ -139,6 +141,7 @@ class RouteNavigator:
         self.heading = bias
         self._sample_time = -math.inf
         self._candidate: Vec | None = None
+        self._candidate_votes = 0
         self._change_after = -math.inf
         self._history: deque[tuple[float, Vec]] = deque(maxlen=48)
         self._last_motion = -math.inf
@@ -167,6 +170,7 @@ class RouteNavigator:
                 self.heading = route.heading
                 self._sample_time = stamp
                 self._candidate = None
+                self._candidate_votes = 0
                 return self.heading
         if now < self._change_after:
             return self.heading
@@ -178,22 +182,34 @@ class RouteNavigator:
                 target = frontier
         if _dot(target, self.heading) > 0.94:
             self._candidate = None
-        elif self._candidate is not None and _dot(target, self._candidate) > 0.90:
-            # Choose movement directly. Rotating WASD through intermediate keys walks a semicircle.
-            self.heading = target
-            self._candidate = None
-            self._change_after = now + (0.25 if route else 0.70)
+            self._candidate_votes = 0
         else:
-            self._candidate = target
+            if self._candidate is not None and _dot(target, self._candidate) > 0.90:
+                self._candidate_votes += 1
+            else:
+                self._candidate = target
+                self._candidate_votes = 1
+            # Require an extra consistent scan before a sharp reversal when runway ahead is still clear.
+            needed = 3 if (route is not None and _dot(target, self.heading) < -0.2
+                           and clearance_in(route, self.heading) >= 4) else 2
+            if self._candidate_votes >= needed:
+                # Choose movement directly. Rotating WASD through intermediate keys walks a semicircle.
+                self.heading = target
+                self._candidate = None
+                self._candidate_votes = 0
+                self._change_after = now + (0.25 if route else 0.70)
         return self.heading
 
     def _check_motion(self, sample: PreparedScan | None, now: float, speed: float) -> tuple[bool, bool]:
         """Distinguish no motion, a closed loop, and real travel using a short displacement history."""
         if sample is not None and sample.time != self._last_motion:
             self._last_motion = sample.time
+            # A short map blink can coincide with the turn of a pacing loop.
+            # Keep both legs, but never join unrelated paths across a pause.
+            if self._history and sample.time - self._history[-1][0] > 0.65:
+                self._history.clear()
             if sample.shift is None:
                 self._moving = None
-                self._history.clear()
             else:
                 self._moving = math.hypot(*sample.shift) >= 0.65
                 self._history.append((sample.time, sample.shift))
@@ -225,7 +241,13 @@ class RouteNavigator:
             self._stall_start = None
             if self._progress_start is None:
                 self._progress_start = now
-            if now - self._progress_start >= 1.0:
+            # Mere motion can be a repeated sidestep against the same wall.
+            # With registered travel require net progress before trying that
+            # wall again. Without a map, retain the optical-flow fallback.
+            if self.stage and now - self._progress_start >= 1.0:
+                steps = [v for t, v in self._history if t >= self._progress_start]
+                if steps and math.hypot(sum(x for x, _ in steps), sum(y for _, y in steps)) < 10.0:
+                    return None
                 self.stage = 0
                 self._anchor = None
                 self._attempted.clear()
@@ -244,6 +266,7 @@ class RouteNavigator:
         self._history.clear()
         self._stall_start = None
         self._candidate = None
+        self._candidate_votes = 0
         if loop:
             self.stage = max(self.stage, self._loop_attempts)
             self._loop_attempts += 1

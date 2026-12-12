@@ -14,7 +14,7 @@ def glide_mode(ctrl: dict[str, Any]) -> str | None:
     mode = ctrl.get("cursor_mode")
     if mode in ("nav_explore", "nav_unstuck") or (mode == "nav_exit" and not ctrl.get("interact")):
         return "travel"
-    if mode == "melee_target":
+    if mode in ("melee_target", "nav_plate"):
         return "aim"
     if mode in ("evade_vector", "center_guard", "target_lock", "kite_target"):
         buttons = ctrl.get("buttons")

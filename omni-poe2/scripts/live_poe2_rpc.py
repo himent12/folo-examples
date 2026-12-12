@@ -149,6 +149,8 @@ def resolve_engine_cmd(args: argparse.Namespace) -> list[str]:
         "--horizon", str(args.horizon),
         "--sample-steps", str(args.sample_steps),
     ])
+    if count := getattr(args, "encounter_q", 0):
+        cmd.extend(["--encounter-q", str(count)])
     mode_arg = getattr(args, "mode", None)
     if mode_arg:
         cmd.extend(["--mode", str(mode_arg)])
@@ -312,7 +314,9 @@ class LiveEngineClient:
         rw, rh = self.model_res
         im = (
             frame_pil if frame_pil.size == (rw, rh) else frame_pil.resize((rw, rh), Image.Resampling.BILINEAR)
-        ).convert("RGB")
+        )
+        if im.mode != "RGB":
+            im = im.convert("RGB")
         flags = (
             (FLAG_WANT_IMAGINED_RGB if want_imagined_rgb else 0)
             | (FLAG_FAST_ACTOR_ONLY if fast_actor_only else 0)
@@ -507,7 +511,8 @@ class AsyncInferenceWorker:
             self._stop_done = True
 
     def _run(self) -> None:
-        ema_dt = 0.0
+        # Throughput includes frame acquisition, throttle waits, signal extraction and RPC.
+        completed: deque[float] = deque(maxlen=17)
         last_infer_start: float | None = None
         try:
             while True:
@@ -539,7 +544,7 @@ class AsyncInferenceWorker:
                     if do_reset:
                         self._ext.reset()
                         last_infer_start = None
-                        ema_dt = 0.0
+                        completed.clear()
                         self.client.reset()
                         with self._cond:
                             if job_gen == self._reset_gen and not self._reset_req:
@@ -552,8 +557,11 @@ class AsyncInferenceWorker:
                     elif job is not None:
                         frame_pil: Image.Image = job["frame_pil"]
                         last_infer_start = time.perf_counter()
-                        hp, mana, act, flow, _ = self._ext.update(np.asarray(frame_pil, dtype=np.uint8))
-                        t0 = time.perf_counter()
+                        rgb = job.get("frame_rgb")
+                        if rgb is None:
+                            hp, mana, act, flow, _ = self._ext.update(np.asarray(frame_pil, dtype=np.uint8))
+                        else:
+                            hp, mana, act, flow, _ = self._ext.update(rgb, image=frame_pil)
                         infer_kw: dict[str, Any] = {
                             "hp_pct": hp,
                             "mana_pct": mana,
@@ -569,8 +577,6 @@ class AsyncInferenceWorker:
                         tel, imag = self.client.infer(frame_pil, **infer_kw)
                         if "captured_at" in job and isinstance(tel, dict):
                             tel = dict(tel, captured_at=job["captured_at"])
-                        dt = max(1e-4, time.perf_counter() - t0)
-                        ema_dt = dt if ema_dt <= 0.0 else (0.75 * ema_dt + 0.25 * dt)
                         with self._cond:
                             stale = (job_gen != self._reset_gen) or self._reset_req or self._stop
                             if not stale:
@@ -579,7 +585,9 @@ class AsyncInferenceWorker:
                                     self._imag = imag
                                     self._src_frame = frame_pil
                                     self._err = None
-                                    self._hz = 1.0 / ema_dt
+                                    completed.append(time.perf_counter())
+                                    elapsed = completed[-1] - completed[0]
+                                    self._hz = (len(completed) - 1) / elapsed if elapsed > 0.0 else 0.0
                         if not stale and self._on_result is not None:
                             self._on_result(tel)
                 except Exception as exc:

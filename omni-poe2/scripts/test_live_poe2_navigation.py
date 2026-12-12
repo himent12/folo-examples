@@ -88,6 +88,25 @@ class TestRiverbank(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertEqual(result.stage, 1)
 
+    def test_pacing_and_brief_map_blinks_do_not_reset_escape(self) -> None:
+        nav = RouteNavigator((1, 0), True)
+        for t in (0, 0.5, 1, 1.5):
+            result = nav.recovery(t, 0, PreparedScan(0, UiFrameScan(), t, shift=(0, 0)))
+        self.assertEqual(result.stage, 1)
+        for i in range(16):
+            t = 2.5 + i * 0.2
+            shift = None if i % 5 == 4 else ((4.0 if i % 5 < 2 else -4.0), 0.0)
+            result = nav.recovery(t, 0.2, PreparedScan(0, UiFrameScan(), t, shift=shift))
+            if result:
+                break
+            self.assertEqual(nav.stage, 1)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.stage, 2)
+        for i in range(9):
+            t = 7 + i * 0.2
+            nav.recovery(t, 0.2, PreparedScan(0, UiFrameScan(), t, shift=(3.0, 0.0)))
+        self.assertEqual(nav.stage, 0)
+
     def test_slow_steady_camera_can_move_less_than_a_pixel_per_frame(self) -> None:
         nav = RouteNavigator((1, 0), False)
         rng = np.random.default_rng(13)
@@ -138,6 +157,28 @@ class TestCursorMovement(unittest.TestCase):
         self.addCleanup(self.controller.close)
         self.controller.set_armed(True)
         self.tel = CampaignMacroBrain(clock=self.clock).decide(_make_tel())
+
+    def test_dodge_uses_updated_direction_after_releasing_attack(self) -> None:
+        self.controller.apply(_make_tel())
+        self.clock.advance(0.04)
+        self.backend.events.clear()
+        self.controller.apply(_make_tel(control={"buttons": {"move_a": True, "dodge_roll": True}}))
+        events = self.backend.events
+        roll = events.index(("key", ("space", True)))
+        for prior in (("key", ("d", False)), ("key", ("a", True)), ("mouse", ("LMB", False))):
+            self.assertLess(events.index(prior), roll)
+
+    def test_failed_release_does_not_commit_an_uncertain_roll(self) -> None:
+        self.controller.apply(_make_tel())
+        self.clock.advance(0.04)
+        self.backend.fail_release_once = True
+        self.backend.events.clear()
+        dodge = _make_tel(control={"buttons": {"move_a": True, "dodge_roll": True}})
+        self.assertEqual(self.controller.apply(dodge), "RELEASE RETRY")
+        self.assertNotIn(("key", ("space", True)), self.backend.events)
+        self.clock.advance(0.04)
+        self.controller.apply(dodge)
+        self.assertIn(("key", ("space", True)), self.backend.events)
 
     def test_time_based_ease_accelerates_settles_and_rejects_jitter(self) -> None:
         for hz in (30, 60, 120, 240):
