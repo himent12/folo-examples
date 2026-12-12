@@ -684,6 +684,7 @@ def observe(
         if not boss_active and score >= 0.32 and 0.105 <= distance <= 0.42:
             probes.append((score, distance, xy))
     history = history.inspect_approach(probes, aspect, motion)
+    body = locate_miller(boxes, previous.miller_xy if previous else None) if boss_active else None
     nearby = []
     for xy, score, distance in proposals:
         # A kill leaves a bright, enemy-shaped corpse. A visible bar or outline
@@ -692,7 +693,9 @@ def observe(
         # Inside melee range, require motion through the center of a faint box.
         tight = score < 0.25 and distance < 0.19
         moving = any(_distance(xy, p, aspect) < (0.035 if tight else 0.06) for p in motion)
-        if (fallen and _distance(xy, fallen, aspect) < 0.094) or history.grave_age(xy, aspect, 0.094) < 3.5:
+        if xy != body and (
+            (fallen and _distance(xy, fallen, aspect) < 0.094) or history.grave_age(xy, aspect, 0.094) < 3.5
+        ):
             # The death animation moves and can produce a very strong box.
             # Reacquire here only from a live outline or health bar.
             continue
@@ -726,7 +729,49 @@ def observe(
         elif score >= 0.32 and not recovering:
             # Looking at a proposal can reveal an outline. It cannot authorize a strike.
             candidates.append(Target(xy, "FOLO proposal", score))
-    body = locate_miller(boxes, previous.miller_xy if previous else None) if boss_active else None
+
+    # Hovered proposals have already had a chance to expose a live cue.
+    probe = (
+        tracked
+        if not boss_active
+        and previous
+        and previous.target
+        and previous.target.source == "FOLO proposal"
+        and 0.10 <= now - previous.seen <= 0.24
+        else None
+    )
+
+    def is_rigid(xy: Vec, *, stale: bool = False) -> bool:
+        inspected = probe is not None and _distance(probe, xy, aspect) < 0.045
+        return history.rigid(xy, aspect, stale=stale, inspected=inspected)
+
+    # Remove rigid detections from the pack before ranking. A stale lock on
+    # the body must not displace another enemy or authorize a crowd skill.
+    rejected_boxes: list[Vec] = []
+
+    def rejected_here(xy: Vec) -> bool:
+        return any(_distance(xy, p, aspect) < 0.04 for p in rejected_boxes)
+
+    def near_kill(xy: Vec) -> bool:
+        return not boss_active and (recovering or history.grave_age(xy, aspect, 0.18) < 6.0)
+
+    if history.kills:
+        for candidate in candidates:
+            xy = candidate.xy
+            if (
+                candidate.source == "FOLO"
+                and _distance(xy, hero, aspect) <= 0.19
+                and near_kill(xy)
+                and not rejected_here(xy)
+                and is_rigid(xy)
+            ):
+                rejected_boxes.append(xy)
+                history = history.inspected(xy)
+
+    if rejected_boxes:
+        for i, candidate in enumerate(candidates):
+            if candidate.source == "FOLO" and rejected_here(candidate.xy):
+                candidates[i] = Target(candidate.xy, "FOLO proposal", min(candidate.score, 0.72))
 
     def priority(target: Target) -> float:
         distance = _distance(target.xy, hero, aspect)
@@ -761,7 +806,11 @@ def observe(
             and target.source == "FOLO"
             and _distance(tracked, target.xy, aspect) > 0.11
         )
-        rejected = not boss_active and previous.target.source == "FOLO" and history.stationary(tracked, aspect)
+        rejected = (
+            not boss_active
+            and previous.target.source == "FOLO"
+            and (history.stationary(tracked, aspect) or rejected_here(tracked))
+        )
         if not rejected and (not confirmed or brief_flash):
             target = Target(tracked, previous.target.source, previous.target.score)
             seen = previous.seen
@@ -771,24 +820,14 @@ def observe(
     windup = None if boss_active else scan_windup(rgb, now, prior_charge, shift, channels=windup_ch)
     thunder_frames = min(2, 1 + (previous.thunder_frames if previous else 0)) if thunder_equipped(a) else 0
     pack = tuple(t for t in confirmed if t.source != "FOLO" or t.score >= 0.58)
-    # A weak proposal inspected on the preceding scan has already had a
-    # chance to expose a live outline. A jump in confidence alone shouldn't
-    # start a swing against the same rigid patch when the camera pans.
-    just_inspected = bool(
-        not boss_active
-        and previous
-        and previous.target
-        and previous.target.source == "FOLO proposal"
-        and 0.10 <= now - previous.seen <= 0.24
-        and tracked
-        and target
-        and _distance(tracked, target.xy, aspect) < 0.045
-    )
     rigid = bool(
         target
         and target.source == "FOLO"
+        and target.xy != body
         and _distance(target.xy, hero, aspect) <= 0.19
-        and history.rigid(target.xy, aspect, stale=seen < now, inspected=just_inspected)
+        # Current post-kill candidates already passed the check before ranking.
+        and (seen < now or not history.kills or not near_kill(target.xy))
+        and is_rigid(target.xy, stale=seen < now)
     )
     if target and seen == now and not boss_active:
         # Refresh a rejected patch only while the pixels still move with the
@@ -800,16 +839,6 @@ def observe(
         )
         if rigid or recheck:
             history = history.inspected(target.xy)
-    if (
-        rigid
-        and not boss_active
-        and target
-        and (recovering or history.grave_age(target.xy, aspect, 0.18) < 6.0)
-    ):
-        # Inspect a rigid post-kill detection with the cursor only. Even just
-        # outside striking range, don't chase it or count it toward a pack.
-        pack = tuple(t for t in pack if t.source != "FOLO" or _distance(t.xy, target.xy, aspect) >= 0.04)
-        target = Target(target.xy, "FOLO proposal", min(target.score, 0.72))
     if (
         not boss_active
         and target

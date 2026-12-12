@@ -248,6 +248,44 @@ class RigidityTests(unittest.TestCase):
         self.assertFalse(e.pack)
         self.assertIsNone(melee_command(e, e.time, (0.5, 0.45), None))
 
+    def test_locked_corpse_cannot_hide_or_join_a_live_target(self):
+        from unittest.mock import patch
+
+        from live_poe2_encounter import observe
+        from live_poe2_thunder import pack_in_cone
+
+        frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 2, 0), 2, 1)
+        rgb = np.repeat(frame[:, :, None], 3, axis=2)
+        box = {"class_id": 1, "cx": 0.595, "cy": 0.45, "score": 0.96}
+        prior = observe(rgb, [], 0, None)
+        prior = observe(rgb, [], 0.26, prior)
+        history = replace(prior.history, kills=(((0.67, 0.45), -3.0),))
+        bar = Target((0.55, 0.40), "health bar", 0.92)
+        old = Target((0.595, 0.45), "FOLO", 0.93)
+        for target in (None, old):
+            with patch("live_poe2_encounter._red_targets", return_value=([bar], None)):
+                e = observe(rgb, [box], 0.52, replace(prior, history=history, target=target))
+                self.assertEqual(e.target, bar)
+                self.assertEqual(e.pack, (bar,))
+                self.assertFalse(pack_in_cone(bar, e.pack, (0.5, 0.45), self.aspect))
+
+    def test_miller_can_cross_an_earlier_kill(self):
+        from live_poe2_encounter import observe
+
+        frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 2, 0), 2, 1)
+        rgb = np.repeat(frame[:, :, None], 3, axis=2)
+        box = {"class_id": 1, "cx": 0.625, "cy": 0.45, "score": 0.96, "h": 0.23, "w": 0.13}
+        prior = observe(rgb, [], 1.0, None, boss_active=True)
+        dead = (0.625, 0.45)
+        other = (0.42, 0.45)
+        history = replace(prior.history, kills=((dead, 0.0), (other, 1.0)))
+        prior = replace(prior, history=history, fallen=other, last_kill=1.0)
+        e = observe(rgb, [box], 1.14, prior, boss_active=True)
+        self.assertEqual(e.miller_xy, dead)
+        self.assertIsNotNone(e.target)
+        self.assertTrue(e.on_miller(e.target))
+        self.assertIsNotNone(melee_command(e, e.time, (0.5, 0.45), None))
+
     def test_rigidity_veto_only_applies_to_model_only_swings(self):
         target = Target(self.pos, "FOLO", 0.92)
         e = Encounter(0, self.gray, (), target, 0, self.aspect, rigid=True)
