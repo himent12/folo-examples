@@ -24,6 +24,7 @@ from live_poe2_volley import Windup, scan_windup
 from PIL import Image
 
 Vec = tuple[float, float]
+_MILLER_REACH = 0.175
 
 
 @dataclass(frozen=True)
@@ -701,7 +702,7 @@ def observe(
         # Within reach, also check the surrounding death animation before
         # selecting a body. Farther out only an overlapping grave bars
         # pursuit. An adjacent stationary boss can still be approached.
-        radius = 0.18 if _distance(xy, hero, aspect) <= 0.19 else 0.095
+        radius = 0.18 if _distance(xy, hero, aspect) <= _MILLER_REACH else 0.095
         return unoccupied_kill(xy) or (
             history.grave_age(xy, aspect, radius) < 6.0 and history.rigid(xy, aspect, stale=False)
         )
@@ -805,7 +806,7 @@ def observe(
         wounded = target.source == "health bar" and distance <= 0.185
         # Prefer the Miller when already in reach. Never chase him through
         # a closer pack, or switch from a reliable outline to a weak box.
-        boss = body is not None and distance <= 0.175 and _distance(target.xy, body, aspect) <= 0.095
+        boss = body is not None and distance <= _MILLER_REACH and _distance(target.xy, body, aspect) <= 0.095
         bonus = 0.13 if boss and target.source in ("health bar", "target outline") else 0.0
         return distance - 0.34 * target.score - (0.155 if locked else 0) - (0.055 if wounded else 0) - bonus
 
@@ -863,7 +864,7 @@ def observe(
         and target
         and target.source == "FOLO"
         and not rigid
-        and _distance(target.xy, hero, aspect) <= 0.175
+        and _distance(target.xy, hero, aspect) <= _MILLER_REACH
     ):
         # An extrapolated position cannot overturn an earlier rejection. A new
         # detection, bar or outline can. This check does not affect pursuit.
@@ -925,7 +926,7 @@ def melee_command(
         return None
     in_reach = 0.163 if striking else 0.145
     if encounter.on_miller(t) and encounter.time == encounter.seen:
-        in_reach = 0.175
+        in_reach = _MILLER_REACH
     if distance <= in_reach:
         if encounter.rigid and t.source == "FOLO":
             return None

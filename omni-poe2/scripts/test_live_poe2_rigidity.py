@@ -372,14 +372,17 @@ class RigidityTests(unittest.TestCase):
         frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 2, 0), 2, 1)
         rgb = np.repeat(frame[:, :, None], 3, axis=2)
         corpse = {"class_id": 1, "cx": 0.54, "cy": 0.45, "score": 0.98, "h": 0.23, "w": 0.13}
-        boss = dict(corpse, cx=0.625, score=0.90)
+        # Both are outside actual swing reach, including the narrow band
+        # where the close-range rigidity check still runs.
+        far = dict(corpse, cx=0.625, score=0.90)
+        near = dict(corpse, cx=0.60125, score=0.90)
         prior = observe(rgb, [], 0, None, boss_active=True)
         prior = observe(rgb, [], 0.26, prior, boss_active=True)
         history = replace(prior.history, kills=(((0.54, 0.45), 0.26),))
         prior = replace(prior, history=history, fallen=(0.54, 0.45), last_kill=0.26)
-        for boxes in ([corpse, boss], [boss, corpse]):
+        for boss, boxes in ((far, [corpse, far]), (far, [far, corpse]), (near, [near])):
             e = observe(rgb, boxes, 0.52, prior, boss_active=True)
-            self.assertEqual(e.miller_xy, (0.625, 0.45))
+            self.assertEqual(e.miller_xy, (boss["cx"], 0.45))
             self.assertEqual(e.target.xy, e.miller_xy)
             self.assertEqual(e.pack, (e.target,))
             self.assertIsNotNone(melee_command(e, e.time, (0.5, 0.45), None))
