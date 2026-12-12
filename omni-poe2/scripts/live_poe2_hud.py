@@ -316,7 +316,7 @@ def run_no_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
         while True:
             # Poll global F8/F9/Esc at ~40 Hz on the main thread even if RPC is temporarily blocked.
             controller.poll_global_hotkeys()
-            _, tel, _, _, err, hz, _, eof = runner.snapshot()
+            _, tel, _, _, err, hz, note, eof = runner.snapshot()
             now = time.monotonic()
             if eof:
                 if err:
@@ -337,6 +337,8 @@ def run_no_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
                         f"{m_tag} | {controller.status_label}",
                         flush=True,
                     )
+                elif note:
+                    print(f"[wait] {note}", flush=True)
             time.sleep(0.025)
     except KeyboardInterrupt:
         pass

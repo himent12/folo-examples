@@ -167,6 +167,12 @@ class FastControlLoop:
                 self._err, self._hz, self._status_note, self._eof,
             )
 
+    def _capture_wait_locked(self, note: str) -> None:
+        """Show a capture interruption instead of a frozen recommendation and frame rate."""
+        self._frame = self._src_frame = self._imag = self._tel = None
+        self._hz = 0.0
+        self._status_note = note
+
     def stop(self) -> None:
         with self._lock:
             if self._stop_done:
@@ -269,8 +275,9 @@ class FastControlLoop:
                         with self._lock:
                             self._eof = True
                         break
+                    prev_loop = ema_dt = 0.0
                     with self._lock:
-                        self._status_note = note
+                        self._capture_wait_locked(note)
                     time.sleep(0.01)
                     continue
                 # Do not advance model state or re-infer on duplicate cached frames from real-time video replay.
@@ -345,6 +352,7 @@ class FastControlLoop:
                             oldest = min(captured_at, (tel or {}).get("captured_at", captured_at))
                             if self._async is not None and time.perf_counter() - oldest > 0.15:
                                 self._controller.release_all()
+                                self._capture_wait_locked("Frame expired during processing · inputs released")
                             else:
                                 self._controller.apply(tel)
                     if progress_to_save is not None and self._macro is not None:
@@ -355,6 +363,8 @@ class FastControlLoop:
                         stale = (job_gen != self._reset_gen) or self._reset_req or self._stop
                         if not stale:
                             self._frame = fr
+                            self._tel = self._imag = self._src_frame = None
+                            self._hz = 0.0
                             self._err = str(exc)
                             self._status_note = note
                     time.sleep(0.02)

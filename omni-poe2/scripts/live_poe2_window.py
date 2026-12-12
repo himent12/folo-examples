@@ -87,7 +87,7 @@ class WindowFrameStream:
             self._lock.wait_for(lambda: self._latest is not None or self._closed, timeout=0.075)
             item, self._latest = self._latest, None
         if item is None or not 0 <= time.perf_counter() - item[0] <= 0.15:
-            self.status_note = "Waiting for a fresh window frame"
+            self.status_note = "Waiting for a fresh window frame · try a 60 FPS foreground cap"
             return None
         stamp, w, h, image = item
         if (w, h) != (x1 - x0, y1 - y0):

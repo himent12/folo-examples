@@ -276,6 +276,20 @@ class TestPipeAndShutdownSafety(unittest.TestCase):
         stderr_lines = client.recent_stderr()
         self.assertTrue(any("fake-engine boot line 1" in ln for ln in stderr_lines))
 
+    def test_windows_tree_cleanup_only_launches_fallback_if_needed(self) -> None:
+        for job, terminated in ((48, True), (48, False), (None, False)):
+            client = rpc.LiveEngineClient.__new__(rpc.LiveEngineClient)
+            client.proc = mock.Mock(pid=123)
+            client.proc.poll.return_value = 1
+            client._win_job = job
+            with (mock.patch.object(rpc.sys, "platform", "win32"),
+                  mock.patch.object(rpc, "_terminate_and_close_win32_job", return_value=terminated) as end,
+                  mock.patch.object(rpc.subprocess, "run") as fallback):
+                client.terminate_process()
+            end.assert_called_once_with(job, terminate=True)
+            self.assertIsNone(client._win_job)
+            self.assertEqual(fallback.call_count, int(not terminated))
+
     def test_wedged_fake_engine_shutdown_terminates_without_hanging(self) -> None:
         client = self._spawn_fake_engine(wedged=True)
         worker = hud_mod.AsyncInferenceWorker(client, model_hz=0.0)

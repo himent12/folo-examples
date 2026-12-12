@@ -500,7 +500,8 @@ and **F9** or **Esc** releases controls. Keep the game in the foreground.
 - **Windows capture** is optional. Install `windows-capture==2.0.1` and `opencv-python` for
   `--native-window` in Windowed Fullscreen. The source in `live_poe2_window.py` binds one window
   handle, preserves the original capture timestamp and discards old frames. It releases control
-  on capture loss or a client-size mismatch. Restart the HUD if the game replaces its window.
+  on capture loss or a client-size mismatch. The HUD clears old recommendations and shows
+  the reason for the interruption. Restart the HUD if the game replaces its window.
   If the HUD often shows `SCREEN ONLY`, try a 60 FPS foreground cap and check the game frame
   counter. The HUD does not change game settings.
 - **Policy evaluation** with `--video <clip> --headless-out <output.mp4> --policy-audit` prints

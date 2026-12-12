@@ -196,9 +196,10 @@ def _attach_win32_job(proc: subprocess.Popen) -> int | None:
         return None
 
 
-def _terminate_and_close_win32_job(job: int | None, *, terminate: bool) -> None:
+def _terminate_and_close_win32_job(job: int | None, *, terminate: bool) -> bool:
+    """Report successful tree termination so callers can skip the slower PID fallback."""
     if job is None or sys.platform != "win32":
-        return
+        return False
     try:
         import ctypes
         from ctypes import wintypes
@@ -208,11 +209,12 @@ def _terminate_and_close_win32_job(job: int | None, *, terminate: bool) -> None:
         k32.TerminateJobObject.restype = wintypes.BOOL
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
         k32.CloseHandle.restype = wintypes.BOOL
-        if terminate:
-            k32.TerminateJobObject(wintypes.HANDLE(job), 1)
-        k32.CloseHandle(wintypes.HANDLE(job))
+        try:
+            return terminate and bool(k32.TerminateJobObject(wintypes.HANDLE(job), 1))
+        finally:
+            k32.CloseHandle(wintypes.HANDLE(job))
     except Exception:
-        pass
+        return False
 
 
 class LiveEngineClient:
@@ -366,17 +368,16 @@ class LiveEngineClient:
         pid = self.proc.pid
         if sys.platform == "win32":
             job = getattr(self, "_win_job", None)
-            if job is not None:
-                self._win_job = None
-                _terminate_and_close_win32_job(job, terminate=True)
-            with contextlib.suppress(Exception):
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(pid)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=3.0,
-                    check=False,
-                )
+            self._win_job = None
+            if not _terminate_and_close_win32_job(job, terminate=True):
+                with contextlib.suppress(Exception):
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=3.0,
+                        check=False,
+                    )
         else:
             import signal
 

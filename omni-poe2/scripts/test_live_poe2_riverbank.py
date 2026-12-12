@@ -251,6 +251,50 @@ class StarterMonkTests(unittest.TestCase):
         controller.apply(self.brain.apply(a, _make_tel()))
         self.assertIn(("mouse", ("LMB", False)), backend.events)
 
+    def test_lost_capture_clears_hud_and_releases_controls(self) -> None:
+        published, interrupt, cleared = threading.Event(), threading.Event(), threading.Event()
+        frame = Image.fromarray(beach())
+
+        class Source:
+            status_note = "live"
+            count = 0
+
+            def read_frame(self):
+                self.count += 1
+                if self.count == 1:
+                    return frame
+                if self.count == 2:
+                    published.set()
+                    interrupt.wait(timeout=2)
+                    self.status_note = "Waiting for a fresh frame"
+                else:
+                    cleared.set()
+                return None
+
+            def close(self):
+                pass
+
+        class Client:
+            def infer(self, frame, **kwargs):
+                return _make_tel(), frame
+
+        backend = DummyInputBackend()
+        controller = DesktopController(ControllerConfig(enable_control=True), backend=backend)
+        controller.set_armed(True)
+        loop = FastControlLoop(Source, Client(), controller, model_hz=60, mode="reflex", horizon=2,
+                               sample_steps=1, want_imagined_rgb=True)
+        try:
+            self.assertTrue(published.wait(timeout=1))
+            self.assertTrue(all(x is not None for x in loop.snapshot()[:4]))
+            self.assertIn(("key", ("d", True)), backend.events)
+            interrupt.set()
+            self.assertTrue(cleared.wait(timeout=1))
+            self.assertIn(("key", ("d", False)), backend.events)
+            self.assertEqual(loop.snapshot(), (None, None, None, None, None, 0.0, "Waiting for a fresh frame", False))
+        finally:
+            interrupt.set()
+            loop.stop()
+
     def test_slow_inference_never_blocks_menu_release(self) -> None:
         started, finish = threading.Event(), threading.Event()
         pressed, released = threading.Event(), threading.Event()
