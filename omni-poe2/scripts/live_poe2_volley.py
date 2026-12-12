@@ -105,13 +105,53 @@ def scan_windup(
     return best
 
 
-def sidestep(source: Vec, clearance: tuple[int, ...], heading: Vec, *, boss: bool = False) -> Vec | None:
-    """Step across the firing line, with a small forward bias to close the gap."""
+def _crossfire(sources: tuple[Vec, ...], clearance: tuple[int, ...], heading: Vec) -> Vec | None:
+    """Cross as many flight paths as possible without turning into another shot."""
+    axes = []
+    for sx, sy in sources:
+        dx, dy = (sx - 0.5) * 16 / 9, sy - 0.46
+        distance = math.hypot(dx, dy)
+        if distance >= 0.075:
+            axes.append((dx / distance, dy / distance))
+    choices = []
+    for i, free in enumerate(clearance):
+        if free < 4:
+            continue
+        x, y = math.cos(i * math.pi / 4), math.sin(i * math.pi / 4)
+        toward = [x * u + y * v for u, v in axes]
+        crossed = sum(abs(dot) <= 0.842 for dot in toward)
+        if not crossed:
+            continue
+        # Prefer crossing all rays. In a narrow lane, move away from a
+        # blocked ray while crossing the others. Preserve the leading
+        # threat as the tie-breaker when two directions are equally safe.
+        into = sum(dot > 0.842 for dot in toward)
+        value = (
+            sum(abs(x * v - y * u) for u, v in axes) / len(axes)
+            + 0.10 * (x * heading[0] + y * heading[1])
+            + min(free, 10) * 0.035
+        )
+        choices.append((crossed, -into, abs(toward[0]) <= 0.842, value, (x, y)))
+    return max(choices)[-1] if choices else None
+
+
+def sidestep(
+    source: Vec,
+    clearance: tuple[int, ...],
+    heading: Vec,
+    *,
+    boss: bool = False,
+    airborne: bool = False,
+    others: tuple[Vec, ...] = (),
+) -> Vec | None:
+    """Close the gap on a windup, then favour crossing the line of a projectile in flight."""
+    if airborne and others:
+        return _crossfire((source, *others), clearance, heading)
     dx = (source[0] - 0.5) * 16 / 9
     # A boss warning flares near its shoulders. Estimate its centre before choosing a tangent.
     dy = source[1] - 0.46 + (0.055 if boss else 0.0)
     radius = math.hypot(dx, dy)
-    if radius < (0.035 if boss else 0.132):
+    if radius < (0.035 if boss else 0.075 if airborne else 0.132):
         return None
     choices = []
     for i, free in enumerate(clearance):
@@ -123,7 +163,7 @@ def sidestep(source: Vec, clearance: tuple[int, ...], heading: Vec, *, boss: boo
         if abs(toward) > 0.842 or (boss and toward > 0.40):
             continue
         value = (
-            (-0.65 if boss else 1.75) * toward
+            (-0.65 if boss else 0.0 if airborne else 1.75) * toward
             + 1.4 * abs(x * dy - y * dx) / radius
             + 0.28 * (x * heading[0] + y * heading[1])
             + min(free, 10) * 0.075

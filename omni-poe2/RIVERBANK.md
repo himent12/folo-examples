@@ -67,6 +67,13 @@ dark overlay can also cause missed cues. The Miller's crimson warning is useful 
 heavy attacks. Ordinary swings can arrive without it. A visible dry bottle only says
 that there is no usable dose. It does not reveal the exact remaining charge count.
 
+When a Porcupine Crab fires, the Monk can react to the windup or to a burning
+quill in flight. The tracker compares successive views after accounting for camera
+movement. It checks the shape, direction and bright end of a streak and discounts
+stationary fire and lightning flashes. A roll needs room across the firing line.
+A tree can intercept a shot after the roll begins. Point-blank shots can land
+between two scans, and evasion can interrupt an attack.
+
 With `--campaign-ocr`, the campaign tracker waits for two matching area readings.
 The HUD can read the area in a confirmed town while input stays paused. A loading
 screen, death or interrupted confirmation clears pending readings. Keep the area

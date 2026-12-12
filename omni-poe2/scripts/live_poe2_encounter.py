@@ -16,6 +16,7 @@ from live_poe2_capture import (
 from live_poe2_checkpoint import checkpoint_foot
 from live_poe2_miller import locate_miller
 from live_poe2_path import MapRoute, clearance_in
+from live_poe2_quills import Quills, scan_quills
 from live_poe2_rigidity import SceneHistory
 from live_poe2_survival import life_flask_fill
 from live_poe2_thunder import thunder_equipped
@@ -77,6 +78,7 @@ class Encounter:
         default=None, repr=False, compare=False
     )
     nearby_boxes: tuple[Vec, ...] = ()
+    quills: Quills | None = field(default=None, repr=False, compare=False)
 
     def on_miller(self, target: Target) -> bool:
         """Require a localized boss. The persistent nameplate also covers his summons."""
@@ -835,6 +837,7 @@ def observe(
         foot,
         (gray, cur_motion_fft, gray_u8),
         tuple(nearby),
+        None if boss_active else scan_quills(rgb, now, previous.quills if previous else None, shift),
     )
 
 

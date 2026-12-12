@@ -214,9 +214,32 @@ class Survival:
         self._roll_due = math.inf
         self._boss_dodge = False
         self._leaving_pack = False
+        self._airborne = False
         self._prompt_since: float | None = None
         self._warning_origin: Vec | None = None
         self._retreat = CheckpointRetreat()
+
+    def _evade_quill(
+        self,
+        source: Vec,
+        route: MapRoute,
+        heading: Vec,
+        now: float,
+        tap_status: TapStatus | None,
+        *,
+        airborne: bool,
+        others: tuple[Vec, ...] = (),
+    ) -> Withdrawal | None:
+        direction = sidestep(source, route.clearance, heading, airborne=airborne, others=others)
+        if direction is None:
+            return None
+        self._sidestep = direction
+        self._boss_dodge = self._leaving_pack = False
+        self._airborne = airborne
+        self._cross_until = now + 0.48
+        if tap_status is None:
+            self._last_roll = now
+        return Withdrawal(direction, roll=True, volley=True)
 
     def can_wind_up(self, now: float) -> bool:
         """Avoid starting a slow attack immediately after a hit or during a delayed slam."""
@@ -322,6 +345,20 @@ class Survival:
             self._boss_dodge = False
             self._sidestep = None
             self._roll_due = math.inf
+        # An incoming quill can outlive its source and arrive between consecutive
+        # strikes. Keep moving across its path even if the first hit lowered life.
+        rays = scene.quills if not scene.boss_active else None
+        can_roll = now - self._last_roll >= 1.20
+        if rays and rays.incoming and can_roll and 0 <= now - scene.time < 0.15:
+            dodge = self._evade_quill(
+                rays.incoming, route, heading, now, tap_status, airborne=True, others=rays.others
+            )
+            if dodge is not None:
+                return dodge
+        if self._airborne and self._sidestep and not self._leaving_pack and now < self._cross_until:
+            if not scene.boss_active and clearance_in(route, self._sidestep) >= 3:
+                return Withdrawal(self._sidestep, volley=True)
+            self._sidestep = None
         if self._empty_since is not None and scene.flask is not None and 0 < hp < 0.55:
             retreat = self._retreat.update(now, scene.time, scene.checkpoint, route, away)
             if retreat is not None:
@@ -345,16 +382,13 @@ class Survival:
         if not critical:
             self._away = None
             self._until = -math.inf
+            # A blocked flight path can still leave a good escape from a
+            # different windup. Give checkpoint recovery the first choice.
             charge = scene.windup
-            if charge and 0 <= now - scene.time < 0.19 and charge.ready(now) and now - self._last_roll >= 1.20:
-                direction = sidestep(charge.xy, route.clearance, heading)
-                if direction is not None:
-                    self._sidestep = direction
-                    self._boss_dodge = False
-                    self._leaving_pack = False
-                    self._cross_until = now + 0.48
-                    self._last_roll = now
-                    return Withdrawal(direction, roll=True, volley=True)
+            if charge and can_roll and 0 <= now - scene.time < 0.19 and charge.ready(now):
+                dodge = self._evade_quill(charge.xy, route, heading, now, tap_status, airborne=False)
+                if dodge is not None:
+                    return dodge
             if self._sidestep and now < self._cross_until and clearance_in(route, self._sidestep) >= 3:
                 return Withdrawal(self._sidestep, volley=not self._leaving_pack, crowd=self._leaving_pack)
             self._sidestep = None
