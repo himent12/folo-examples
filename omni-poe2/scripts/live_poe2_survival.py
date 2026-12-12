@@ -347,8 +347,8 @@ class Survival:
         # An incoming quill can outlive its source and arrive between consecutive
         # strikes. Keep moving across its path even if the first hit lowered life.
         ray = scene.quills.incoming if scene.quills and not scene.boss_active else None
-        can_roll = 0 <= now - scene.time < 0.15 and now - self._last_roll >= 1.20
-        if ray and can_roll:
+        can_roll = now - self._last_roll >= 1.20
+        if ray and can_roll and 0 <= now - scene.time < 0.15:
             dodge = self._evade_quill(ray, route, heading, now, tap_status, airborne=True)
             if dodge is not None:
                 return dodge
@@ -382,7 +382,7 @@ class Survival:
             # A blocked flight path can still leave a good escape from a
             # different windup. Give checkpoint recovery the first choice.
             charge = scene.windup
-            if charge and can_roll and charge.ready(now):
+            if charge and can_roll and 0 <= now - scene.time < 0.19 and charge.ready(now):
                 dodge = self._evade_quill(charge.xy, route, heading, now, tap_status, airborne=False)
                 if dodge is not None:
                     return dodge

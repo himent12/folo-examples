@@ -188,6 +188,36 @@ class QuillRaySyntheticTests(unittest.TestCase):
                     current = scan_quills(after, 0.10, replace(history, sparks=sparks), (0, 0))
                     self.assertEqual(current.incoming is not None, approaching)
 
+    def test_static_light_between_hero_and_new_projectile_does_not_veto_it(self):
+        before = dark_beach()
+        draw_blob(before, 380, 164, 5, (195, 92, 22))
+        after = before.copy()
+        draw_quill_streak(after, (490, 164), (438, 164))
+        old = scan_quills(before, 0, None, (0, 0))
+        self.assertIsNotNone(scan_quills(after, 0.1, old, (0, 0)).incoming)
+
+    def test_trailing_quill_can_cross_the_leaders_previous_position(self):
+        before, after = dark_beach(), dark_beach()
+        draw_quill_streak(before, (415, 164), (393, 164))
+        draw_quill_streak(before, (475, 164), (453, 164))
+        draw_quill_streak(after, (435, 164), (413, 164))
+        old = scan_quills(before, 0, None, (0, 0))
+        for sparks in (old.sparks, old.sparks[::-1]):
+            new = scan_quills(after, 0.1, replace(old, sparks=sparks), (0, 0))
+            self.assertIsNotNone(new.incoming)
+            self.assertAlmostEqual(new.incoming[0], 424 / 640, places=2)
+
+    def test_static_spark_beside_the_ray_is_not_its_predecessor(self):
+        for dx, dy in ((0, 0), (12, 8), (-8, -4)):
+            with self.subTest(pan=(dx, dy)):
+                before, after = dark_beach(), dark_beach()
+                before[179 - dy : 182 - dy, 398 - dx : 402 - dx] = (195, 92, 22)
+                after[179:182, 398:402] = (195, 92, 22)
+                draw_quill_streak(before, (443 - dx, 164 - dy), (423 - dx, 164 - dy))
+                draw_quill_streak(after, (415, 164), (393, 164))
+                history = scan_quills(before, 0, None, (0, 0))
+                self.assertIsNotNone(scan_quills(after, 0.1, history, (dx / 640, dy / 360)).incoming)
+
     def test_distant_spark_does_not_turn_a_hot_outgoing_tip_into_a_threat(self):
         before, after = dark_beach(), dark_beach()
         draw_blob(before, 500, 164, 5, (195, 92, 22))
@@ -208,10 +238,13 @@ class QuillRaySyntheticTests(unittest.TestCase):
             quills=quills,
             windup=Windup((0.50, 0.67), 0.85, 10, 2, True),
         )
-        step = Survival().update(1.0, 1.0, scene, route, (1, 0))
-        self.assertIsNotNone(step)
-        self.assertTrue(step.volley and step.roll)
-        self.assertGreater(step.direction[0], 0.9)
+        for now in (1.0, 1.17):
+            with self.subTest(now=now):
+                step = Survival().update(now, 1.0, scene, route, (1, 0))
+                self.assertIsNotNone(step)
+                self.assertTrue(step.volley and step.roll)
+                self.assertGreater(step.direction[0], 0.9)
+        self.assertIsNone(Survival().update(1.20, 1.0, scene, route, (1, 0)))
 
     def test_only_airborne_quills_interrupt_a_checkpoint_retreat(self):
         route = MapRoute((1, 0), None, np.zeros((1, 1)), (), None, (10,) * 8)

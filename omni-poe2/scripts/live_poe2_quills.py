@@ -110,41 +110,47 @@ def _warmth(rgb, x, y):
     return float(crop[..., 1][warm].mean())
 
 
-def _approaching(sparks, shift, dt, angle, radius, tip):
-    """Match one predecessor before measuring closing speed or rejecting an outgoing streak."""
-    # A volley can put several sparks on the same bearing. Match the centre
-    # and the near tip together after taking out camera motion. Coordinate
-    # tie-breaks make the result independent of connected component order.
-    cx, cy = radius * math.cos(angle), radius * math.sin(angle)
+def _flight_direction(sparks, shift, dt, center, tip, cells, bounds) -> int:
+    """Return +1 for approach, -1 for recession and 0 without a matching predecessor."""
+    cx, cy = center
+    angle, radius = math.atan2(cy, cx), math.hypot(cx, cy)
+    vx, vy = tip[0] - cx, tip[1] - cy
+    length, near = math.hypot(vx, vy), math.hypot(*tip)
+    left, top, right, bottom = bounds
     best = None
     for x, y, tx, ty in sparks:
         x, tx = x + 640 * shift[0], tx + 640 * shift[0]
         y, ty = y + 360 * shift[1], ty + 360 * shift[1]
         if math.cos(angle - math.atan2(y, x)) < math.cos(0.42):
             continue
-        travel = math.hypot(tip[0] - tx, tip[1] - ty)
-        distance = math.hypot(x - cx, y - cy)
-        if min(travel, distance) > 1250 * dt:
+        # An old spark still visible elsewhere is not the source. A long
+        # streak can legitimately overlap part of its own previous position.
+        i, j = math.floor((x + _HERO[0]) / 4), math.floor((y + _HERO[1]) / 4)
+        overlaps = left <= i <= right and top <= j <= bottom
+        if not overlaps and 0 <= j < cells.shape[0] and 0 <= i < cells.shape[1] and cells[j, i]:
             continue
-        match = (travel + distance, travel, x, y, tx, ty)
+        travel = math.hypot(tip[0] - tx, tip[1] - ty)
+        old_near = math.hypot(tx, ty)
+        dc, dp = math.hypot(x, y) - radius, old_near - near
+        speed_step = max(abs(dc), abs(dp))
+        if travel < 5 or not max(8, 85 * dt) <= speed_step <= 1250 * dt:
+            continue
+        closing = dc >= 2 and dp >= 4 and (tx - tip[0]) * tx + (ty - tip[1]) * ty >= 0.55 * travel * old_near
+        if not closing and not (dc <= -8 and dp <= -4):
+            continue
+        # A trailing quill can cross the leader's old position. Prefer an
+        # approaching track on the same line with comparable length over
+        # reversing the leader. Compact launch sparks still match by distance.
+        lateral = abs((x - cx) * vy - (y - cy) * vx) / length
+        old_length = math.hypot(x - tx, y - ty)
+        consistent = closing and lateral <= 6 and 0.75 * length <= old_length <= 1.33 * length
+        cost = travel + math.hypot(x - cx, y - cy) + 2 * lateral
+        match = (not consistent, cost, not closing)
         if best is None or match < best:
             best = match
     if best is None:
-        return False
-    _, travel, x, y, tx, ty = best
-    old_near = math.hypot(tx, ty)
-    dc, dp = math.hypot(x, y) - radius, old_near - math.hypot(*tip)
-    if dc <= -8 and dp <= -4:
-        return None
-    closing = max(dc, dp)
-    return (
-        dc >= 2
-        and dp >= 4
-        and closing >= 8
-        and 85 * dt <= closing <= 1250 * dt
-        and travel >= 5
-        and (tx - tip[0]) * tx + (ty - tip[1]) * ty >= 0.55 * travel * old_near
-    )
+        return 0
+    return -1 if best[2] else 1
 
 
 def scan_quills(rgb: np.ndarray, now: float, previous: Quills | None, shift: Vec) -> Quills:
@@ -212,12 +218,13 @@ def scan_quills(rgb: np.ndarray, now: float, previous: Quills | None, shift: Vec
             if new.sum() < 5 or (new.mean() < 0.40 and new[proj >= high - 0.35 * length].mean() < 0.30):
                 continue
         tip = (cx + high * vx, cy + high * vy)
-        tracked = (
-            _approaching(previous.sparks, shift, now - previous.time, angle, radius, tip) if previous else False
-        )
-        if tracked is None:
-            continue
-        if not tracked:
+        direction = 0
+        if previous and previous.sparks:
+            bounds = (x.min() // 4, y.min() // 4, x.max() // 4, y.max() // 4)
+            direction = _flight_direction(
+                previous.sparks, shift, now - previous.time, (cx, cy), tip, cells, bounds
+            )
+        if direction <= 0:
             # A single scan needs stronger shape, aim and brightness evidence.
             if (
                 n < 18
@@ -233,9 +240,13 @@ def scan_quills(rgb: np.ndarray, now: float, previous: Quills | None, shift: Vec
         # A fading tail can briefly be as bright as the leading edge on a
         # tracked ray. A clearly hotter far end contradicts an incoming match.
         head, tail = proj >= high - 0.28 * length, proj <= low + 0.28 * length
-        if _warmth(rgb, x[head], y[head]) + (20 if tracked else 0) < _warmth(rgb, x[tail], y[tail]):
+        contrast = _warmth(rgb, x[head], y[head]) - _warmth(rgb, x[tail], y[tail])
+        # A conflicting outward match needs an unmistakably hot inward tip.
+        if contrast + 20 * direction < 0:
             continue
-        candidates.append((tracked, align, -radius, angle, ((cx + _HERO[0]) / 640, (cy + _HERO[1]) / 360)))
+        candidates.append(
+            (direction > 0, align, -radius, angle, ((cx + _HERO[0]) / 640, (cy + _HERO[1]) / 360))
+        )
     blue = blue[-8:]
     best = max(
         (c for c in candidates if all(math.cos(c[3] - a) < math.cos(0.60) for _, a in blue)), default=None
