@@ -104,7 +104,13 @@ class MillerDodge:
         warning = self.warning
         if warning is None:
             return None
-        if self.side is None or clearance_in(route, self.side) < 3:
+        origin = warning[0], warning[1] + 0.055
+        if self.side is not None and clearance_in(route, self.side) < 3:
+            # A lane that closes during the windup can leave a narrow
+            # adjacent exit. Use the same minimum as the ongoing turn.
+            self.side = flank(body, origin, self.side, route, heading, aspect)
+            self.turned = now
+        if self.side is None:
             self.side = sidestep(warning, route.clearance, heading, boss=True)
             if self.side is None and body:
                 self.side = sidestep((body[0], body[1] - 0.055), route.clearance, heading, boss=True)
@@ -115,7 +121,6 @@ class MillerDodge:
         # Follow the turn in the windup. A last-moment reversal sends the
         # Monk back into the impact, so keep the final direction if open.
         if age < self.delay - 0.08 and now - self.turned >= 0.25 and last_roll < self.flash_at:
-            origin = warning[0], warning[1] + 0.055
             self.side = flank(body, origin, self.side, route, heading, aspect) or self.side
             self.turned = now
         if clearance_in(route, self.side) < 3:
@@ -159,13 +164,6 @@ class MillerDodge:
         # A repeat basic swing is plausible only during uninterrupted
         # close contact. A minion or a distant boss cannot start this clock.
         if (
-            self.light
-            and 0 <= last_roll - self.requested < 0.15
-            and 0 <= now - last_roll < 0.24
-            and clearance_in(route, self.light) >= 3
-        ):
-            return self.light, False
-        if (
             not body
             or distance >= 0.216
             or scene.rigid
@@ -175,7 +173,15 @@ class MillerDodge:
             or scene.target.source not in ("FOLO", "target outline", "health bar")
         ):
             self.contact = -math.inf
+            self.light = None
             return None
+        if (
+            self.light
+            and 0 <= last_roll - self.requested < 0.15
+            and 0 <= now - last_roll < 0.24
+            and clearance_in(route, self.light) >= 3
+        ):
+            return self.light, False
         if self.contact == -math.inf or scene.time - self.last_close > 0.36:
             self.contact = scene.time
         self.last_close = scene.time

@@ -198,6 +198,11 @@ class MillerTests(unittest.TestCase):
         self.assertTrue(move.boss and move.roll)
         scene = replace(scene, time=1.7, seen=1.7)
         self.assertFalse(guard.update(1.7, 0.8, scene, lanes, (1, 0)).roll)
+        self.assertIsNone(
+            guard.update(
+                1.71, 0.8, replace(scene, target=None), lanes, (1, 0), tap_status=TapStatus(True, None, 1.65)
+            )
+        )
         # A later confirmed escape has a different heading. Do not resume the old sidestep.
         scene = replace(scene, time=6.65, seen=6.65, miller_xy=None)
         self.assertIsNone(guard.update(6.65, 0.8, scene, lanes, (1, 0), tap_status=TapStatus(True, None, 6.60)))
@@ -215,6 +220,26 @@ class MillerTests(unittest.TestCase):
         )
         self.assertIsNone(melee_command(replace(scene, rigid=True), 0, hero, lanes))
         self.assertFalse(melee_command(replace(scene, miller_xy=None), 0, hero, lanes)[3])
+
+    def test_roll_can_use_the_only_remaining_flank_when_a_lane_closes(self):
+        guard = Survival()
+        route = MapRoute((1, 0), None, np.zeros((1, 1)), (), None, (8,) * 8)
+        scene = Encounter(
+            0,
+            route.walls,
+            (),
+            None,
+            0,
+            16 / 9,
+            boss_active=True,
+            boss_flash=(0.64, 0.405),
+            miller_xy=(0.64, 0.46),
+        )
+        self.assertFalse(guard.update(0, 0.85, scene, route, (1, 0)).roll)
+        scene = replace(scene, time=1.23, boss_flash=None)
+        narrow = replace(route, clearance=(0, 0, 0, 3, 0, 0, 0, 0))
+        move = guard.update(1.23, 0.85, scene, narrow, (1, 0))
+        self.assertTrue(move.roll and move.direction[0] < 0 and move.direction[1] > 0)
 
     def test_centered_warning_reacquires_a_bearing_without_restarting_the_timer(self):
         guard = Survival()
