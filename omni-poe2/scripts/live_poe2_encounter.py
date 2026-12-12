@@ -149,8 +149,9 @@ def _motion(gray: np.ndarray, prev: np.ndarray) -> tuple[Vec, tuple[Vec, ...]]:
     old = np.roll(prev, (round(dy), round(dx)), axis=(0, 1))
     padded = np.pad(old, 1, mode="edge")
     shifts = [padded[y:y+180, x:x+320] for y in range(3) for x in range(3)]
-    residual = np.maximum(gray - np.maximum.reduce(shifts), np.minimum.reduce(shifts) - gray)
-    mask = residual > 6
+    light = gray - np.maximum.reduce(shifts)
+    dark = np.minimum.reduce(shifts) - gray
+    mask = (light > 6) | (dark > 6)
     mask[:max(14, 15 + round(dy))] = mask[min(148, 148 + round(dy)):] = False
     mask[:, :max(24, 25 + round(dx))] = mask[:, min(295, 294 + round(dx)):] = False
     mask[:65, 245:] = mask[:51, :54] = mask[115:, :80] = False
@@ -167,7 +168,14 @@ def _motion(gray: np.ndarray, prev: np.ndarray) -> tuple[Vec, tuple[Vec, ...]]:
             break
         peaks[max(0,y-16):y+17, max(0,x-12):x+13] = 0
         xy = float(x) / 320, float(y) / 180
-        if _playfield(*xy) and 0.105 < _distance(xy, (0.50, 0.45), 1.78) < 0.48:
+        if not _playfield(*xy) or not 0.105 < _distance(xy, (0.50, 0.45), 1.78) < 0.48:
+            continue
+        # A passing body hides some ground and uncovers other ground. Reflections on
+        # wet rock often only brighten or only dim, even after camera compensation.
+        region = np.s_[y-9:y+10, x-6:x+7]
+        active = mask[region]
+        bright = np.count_nonzero(active & (light[region] > 6))
+        if min(bright, np.count_nonzero(active) - bright) >= 2:
             candidates.append(xy)
     return shift, tuple(candidates)
 

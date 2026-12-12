@@ -12,7 +12,7 @@ from PIL import Image
 
 from live_poe2_campaign import CampaignMacroBrain, build_macro_from_args
 from live_poe2_control import ControllerConfig, DesktopController
-from live_poe2_encounter import Encounter, Target, melee_command, observe, urgent_evasion
+from live_poe2_encounter import Encounter, Target, _motion, melee_command, observe, urgent_evasion
 from live_poe2_hud import PolicyAudit
 from live_poe2_loop import FastControlLoop, _fresh_model
 from live_poe2_navigation import RouteNavigator
@@ -205,6 +205,17 @@ class StarterMonkTests(unittest.TestCase):
         target = observe(a, [], 0, None).target
         self.assertEqual(target.source, "target outline")
         self.assertAlmostEqual(target.xy[0], 743 / 1280, delta=0.02)
+
+    def test_wet_ground_brightening_and_dimming_do_not_validate_motion(self) -> None:
+        ground = np.random.default_rng(634).integers(15, 23, (180, 320), dtype=np.int16)
+        first = ground.copy()
+        first[80:95, 209:216] += 64
+        moved = ground.copy()
+        moved[80:95, 204:211] += 64
+        self.assertEqual(_motion(first, ground)[1], ())
+        self.assertEqual(_motion(ground, first)[1], ())
+        _, motion = _motion(moved, first)
+        self.assertTrue(any(math.dist(point, (0.65, 0.48)) < 0.03 for point in motion))
 
     def test_motion_and_ui_alone_never_authorize_a_swing(self) -> None:
         e = Encounter(0, np.zeros((1, 1)), (), Target((0.55, 0.48), "approaching motion", 0.56), 0, 1.78)

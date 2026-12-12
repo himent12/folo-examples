@@ -477,7 +477,8 @@ and **F9** or **Esc** releases controls. Keep the game in the foreground.
 
 - **Targeting** in `live_poe2_encounter.py` combines enemy boxes with overhead life bars and red body
   outlines below a monster nameplate. It compensates for camera movement and aims at approaching motion
-  to check for a highlight. Motion alone cannot trigger an attack. A still, unhighlighted enemy without
+  to check for a highlight. The tracker requires both brightening and darkening in a moving patch
+  to reject reflections on wet ground. Motion alone cannot trigger an attack. A still, unhighlighted enemy without
   a bar can be missed. The Monk approaches with WASD, stops in melee range and waits for the cursor
   before attacking. The HUD reports the active cue. Low life triggers a flask independently of combat.
 - **Weak predictions** are opt-in with `--enemy-proposals` and require a matching engine build.
