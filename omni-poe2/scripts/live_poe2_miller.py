@@ -157,9 +157,12 @@ class MillerDodge:
         age = now - self.flash_at
         distance = math.hypot((body[0] - 0.50) * scene.aspect, body[1] - 0.46) if body else math.inf
         if age < (1.65 if self.delay > 1.0 else 1.36):
+            # Plan the exit as soon as the warning appears, even when a
+            # close strike can finish before the Monk needs to start moving.
+            crossing = self._cross(now, body, route, heading, last_roll, scene.aspect)
             if age < 0.46 and distance < 0.205 and hp >= 0.40 and self.delay > 1.0:
                 return None
-            return self._cross(now, body, route, heading, last_roll, scene.aspect)
+            return crossing
 
         # A repeat basic swing is plausible only during uninterrupted
         # close contact. A minion or a distant boss cannot start this clock.

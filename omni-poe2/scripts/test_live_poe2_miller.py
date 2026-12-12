@@ -241,6 +241,30 @@ class MillerTests(unittest.TestCase):
         move = guard.update(1.23, 0.85, scene, narrow, (1, 0))
         self.assertTrue(move.roll and move.direction[0] < 0 and move.direction[1] > 0)
 
+    def test_slam_tracks_an_exit_even_while_the_monk_is_still_striking(self):
+        guard = Survival()
+        route = MapRoute((1, 0), None, np.zeros((1, 1)), (), None, (8,) * 8)
+        scene = Encounter(
+            0,
+            route.walls,
+            (),
+            None,
+            0,
+            16 / 9,
+            boss_active=True,
+            boss_flash=(0.60, 0.405),
+            miller_xy=(0.60, 0.46),
+        )
+        taps = TapStatus(True, None, -float("inf"))
+        self.assertIsNone(guard.update(0, 0.85, scene, route, (1, 0), tap_status=taps))
+        narrow = replace(route, clearance=(0, 0, 0, 3, 0, 0, 0, 0))
+        scene = replace(scene, time=0.50, boss_flash=None, miller_xy=None)
+        step = guard.update(0.50, 0.85, scene, narrow, (1, 0), tap_status=taps)
+        self.assertIsNotNone(step)
+        self.assertFalse(step.roll)
+        move = guard.update(1.24, 0.85, replace(scene, time=1.24), narrow, (1, 0), tap_status=taps)
+        self.assertTrue(move.roll and move.direction[0] < 0 and move.direction[1] > 0)
+
     def test_centered_warning_reacquires_a_bearing_without_restarting_the_timer(self):
         guard = Survival()
         lanes = MapRoute((1, 0), None, np.zeros((1, 1)), (), None, (8,) * 8)
