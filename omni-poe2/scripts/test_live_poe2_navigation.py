@@ -291,15 +291,23 @@ class TestCursorMovement(unittest.TestCase):
         loop._reset_gen = 0
         loop._reset_req = loop._stop = loop._paused = False
         loop._lock = mock.MagicMock()
-        # The first scan expires in preparation, the second while acquiring the lock.
-        loop._lock.__enter__.side_effect = lambda: self.clock.advance(lock_delay)
+
+        # Simulate expiry in the scan or behind each lock, without sleeping.
+        def wait_at(stage):
+            if delay == stage:
+                self.clock.advance(0.010)
+
+        loop._lock.__enter__.side_effect = lambda: wait_at("loop")
+        decision = mock.MagicMock()
+        decision.__enter__.side_effect = lambda: wait_at("campaign")
+        tap = mock.PropertyMock(side_effect=lambda: wait_at("taps"))
         brain = CampaignMacroBrain(step_id="a1_riverbank", starter_monk=True, clock=self.clock)
         loop._macro = brain
         assisted = []
 
         def prepare(frame, det_boxes=None, **kwargs):
             assisted.append((det_boxes, kwargs.get("enemy_proposals")))
-            self.clock.advance(0.010 - lock_delay)
+            wait_at("scan")
             return PreparedScan(
                 brain._scan_gen,
                 UiFrameScan(menu_open=True),
@@ -308,8 +316,12 @@ class TestCursorMovement(unittest.TestCase):
             )
 
         brain.prepare_scan = prepare
-        with mock.patch("live_poe2_loop.time.perf_counter", self.clock):
-            for lock_delay in (0.0, 0.010):
+        with (
+            mock.patch("live_poe2_loop.time.perf_counter", self.clock),
+            mock.patch.object(brain, "decision_guard", return_value=decision),
+            mock.patch.object(DesktopController, "tap_status", tap),
+        ):
+            for delay in ("scan", "loop", "campaign", "taps"):
                 captured = self.clock.advance(0.2)
                 boxes = [{"class_id": 1}]
                 tel = dict(
@@ -322,21 +334,21 @@ class TestCursorMovement(unittest.TestCase):
                     mana_pct=0.8,
                 )
                 with loop._observation(np.zeros((8, 8)), tel, captured, True, 0) as result:
-                    pixels, pending, oldest = result
+                    pixels, pending, oldest, taps = result
                     self.assertEqual(oldest, captured)
                     self.assertTrue(pixels["screen_only"])
                     self.assertFalse(pixels["cur_boxes"])
                     self.assertNotIn("enemy_proposals", pixels)
                     self.assertNotIn("control", pixels)
-                    out, _ = brain.commit_scan_and_decide(pending, pixels)
+                    out, _ = brain.commit_scan_and_decide(pending, pixels, tap_status=taps)
                     self.assertEqual(self.controller.apply(out), "MACRO PAUSED")
-            self.assertEqual(assisted, [(boxes, boxes), ([], None)] * 2)
+            self.assertEqual(assisted, [(boxes, boxes), ([], None)] * 4)
             self.assertTrue(brain._quest_observer._await_area)
             # A fresh inference remains tied to its original frame.
             captured = self.clock.advance(0.2)
             tel["captured_at"] = captured - 0.05
             with loop._observation(np.zeros((8, 8)), tel, captured, True, 0) as result:
-                fresh, _, oldest = result
+                fresh, _, oldest, _ = result
                 self.assertEqual(oldest, captured - 0.05)
                 self.assertEqual(fresh["cur_boxes"], boxes)
                 self.assertEqual(fresh["captured_at"], oldest)

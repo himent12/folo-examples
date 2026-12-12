@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 from live_poe2_campaign import CampaignMacroBrain
 from live_poe2_capture import LiveSignalExtractor, ScreenCaptureSource, VideoFrameSource
-from live_poe2_control import MAX_INPUT_AGE_S, DesktopController
+from live_poe2_control import MAX_INPUT_AGE_S, DesktopController, TapStatus
 from live_poe2_navigation import PreparedScan
 from live_poe2_rpc import AsyncInferenceWorker
 from live_poe2_window import WindowFrameStream
@@ -199,7 +199,7 @@ class FastControlLoop:
         captured_at: float,
         screen_active: bool,
         generation: int,
-    ) -> Iterator[tuple[dict[str, Any] | None, PreparedScan | None, float] | None]:
+    ) -> Iterator[tuple[dict[str, Any] | None, PreparedScan | None, float, TapStatus | None] | None]:
         """Scan outside the lock, then validate age and generation under the commit lock."""
         macro = self._macro
         enabled = self._controller.enabled
@@ -227,19 +227,26 @@ class FastControlLoop:
                 if generation != self._reset_gen or self._reset_req or self._stop or self._paused:
                     yield None
                     return
-                now = time.perf_counter()
-                if not live or 0 <= now - oldest < MAX_INPUT_AGE_S:
-                    if enabled and tel is not None:
-                        tel = dict(tel, captured_at=oldest)
-                    yield tel, pending, oldest
-                    return
-                if not (
-                    screen_active and tel and oldest < captured_at and 0 <= now - captured_at < MAX_INPUT_AGE_S
-                ):
-                    self._suspend_input()
-                    self._capture_wait_locked("Frame expired during processing · inputs released")
-                    yield None
-                    return
+                # Reading acknowledged taps can block behind the cursor worker. Check
+                # the budget after that wait and after acquiring the campaign lock.
+                taps = self._controller.tap_status if macro is not None else None
+                with macro.decision_guard() if macro is not None else contextlib.nullcontext():
+                    now = time.perf_counter()
+                    if not live or 0 <= now - oldest < MAX_INPUT_AGE_S:
+                        if enabled and tel is not None:
+                            tel = dict(tel, captured_at=oldest)
+                        yield tel, pending, oldest, taps
+                        return
+                    if not (
+                        screen_active
+                        and tel
+                        and oldest < captured_at
+                        and 0 <= now - captured_at < MAX_INPUT_AGE_S
+                    ):
+                        self._suspend_input()
+                        self._capture_wait_locked("Frame expired during processing · inputs released")
+                        yield None
+                        return
             # Retry once without model boxes, proposals or commands. This also covers
             # an inference expiring while a fresh scan waits for the commit lock.
             tel = _screen_only(tel, tel["model_hz"])
@@ -430,7 +437,7 @@ class FastControlLoop:
                     progress_to_save: tuple[int, str, list[str]] | None = None
                     with self._observation(fr_rgb, tel, captured_at, active, job_gen) as observation:
                         if observation is not None:
-                            tel, pending_scan, oldest = observation
+                            tel, pending_scan, oldest, taps = observation
                             if tel and tel.get("screen_only"):
                                 imag = None
                             if self._macro is not None:
@@ -438,7 +445,7 @@ class FastControlLoop:
                                     pending_scan,
                                     tel,
                                     obs_flow_speed=flow,
-                                    tap_status=self._controller.tap_status,
+                                    tap_status=taps,
                                 )
                             self._frame = fr
                             self._tel = tel

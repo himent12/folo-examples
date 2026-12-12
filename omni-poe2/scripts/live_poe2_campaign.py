@@ -190,6 +190,10 @@ class CampaignMacroBrain:
         self._active_loot_key = None
         self._loot_blacklist.clear()
 
+    def decision_guard(self) -> threading.RLock:
+        """Keep the live age check and the following decision in one campaign transaction."""
+        return self._lock
+
     def _town_stop(self) -> bool:
         return self._starter_monk and (self._town_seen or self._steps[self._idx].id == "a1_town")
 
