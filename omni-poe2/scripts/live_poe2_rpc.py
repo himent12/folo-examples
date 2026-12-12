@@ -565,6 +565,8 @@ class AsyncInferenceWorker:
                         if job.get("reflex_only"):
                             infer_kw["reflex_only"] = True
                         tel, imag = self.client.infer(frame_pil, **infer_kw)
+                        if "captured_at" in job and isinstance(tel, dict):
+                            tel = dict(tel, captured_at=job["captured_at"])
                         dt = max(1e-4, time.perf_counter() - t0)
                         ema_dt = dt if ema_dt <= 0.0 else (0.75 * ema_dt + 0.25 * dt)
                         with self._cond:

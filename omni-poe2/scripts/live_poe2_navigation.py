@@ -5,11 +5,14 @@ from __future__ import annotations
 import math
 from collections import deque
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from PIL import Image
 
 from live_poe2_capture import estimate_camera_flow
+from live_poe2_encounter import Encounter
+from live_poe2_path import MapRoute, clearance_in, open_detour
 from live_poe2_vision_ui import MinimapAnalysis, UiFrameScan
 
 Vec = tuple[float, float]
@@ -24,6 +27,70 @@ def _unit(x: float, y: float) -> Vec:
     return (x / size, y / size) if size > 1e-6 else (0.0, 0.0)
 
 
+_EMPTY_BUTTONS: dict[str, bool] = {
+    "move_w": False,
+    "move_a": False,
+    "move_s": False,
+    "move_d": False,
+    "primary_attack": False,
+    "secondary_skill": False,
+    "skill_burst": False,
+    "dodge_roll": False,
+    "life_flask": False,
+}
+
+
+def _vec_to_wasd(dx: float, dy: float, deadzone: float = 0.25) -> dict[str, bool]:
+    out = dict(_EMPTY_BUTTONS)
+    if dy <= -deadzone:
+        out["move_w"] = True
+    elif dy >= deadzone:
+        out["move_s"] = True
+    if dx <= -deadzone:
+        out["move_a"] = True
+    elif dx >= deadzone:
+        out["move_d"] = True
+    return out
+
+
+def make_nav_control(
+    *,
+    dx: float,
+    dy: float,
+    cursor_mode: str,
+    aim_xy: tuple[float, float] | None = None,
+    click_lmb: bool = False,
+    dodge: bool = False,
+    pause_inputs: bool = False,
+    hero_xy: tuple[float, float] = (0.50, 0.46),
+) -> dict[str, Any]:
+    """Translate a world direction and an independent screen target into the controller schema."""
+    hx, hy = hero_xy
+    ndx, ndy = _unit(dx, dy)
+    buttons = _vec_to_wasd(ndx, ndy)
+    buttons["primary_attack"] = bool(click_lmb)
+    buttons["dodge_roll"] = bool(dodge)
+    if aim_xy is not None:
+        ax, ay = max(0.06, min(0.94, aim_xy[0])), max(0.08, min(0.84, aim_xy[1]))
+    else:
+        ax = max(0.10, min(0.90, hx + ndx * 0.24))
+        ay = max(0.12, min(0.78, hy + ndy * 0.22))
+    ctrl: dict[str, Any] = {
+        "aim_x": round(ax, 4),
+        "aim_y": round(ay, 4),
+        "hero_x": round(hx, 4),
+        "hero_y": round(hy, 4),
+        "move_dx": round(ndx, 4),
+        "move_dy": round(ndy, 4),
+        "cursor_mode": cursor_mode,
+        "buttons": buttons,
+    }
+    if aim_xy is not None and cursor_mode == "nav_exit":
+        ctrl["interact"] = True
+    if pause_inputs:
+        ctrl["pause_inputs"] = True
+    return ctrl
+
 @dataclass(frozen=True)
 class PreparedScan:
     """Pixels and motion evidence committed together only if the scan is still current."""
@@ -33,6 +100,8 @@ class PreparedScan:
     time: float
     gray: np.ndarray | None = None  # Absent for an immediate safety interrupt.
     shift: Vec | None = None
+    route: MapRoute | None = None
+    encounter: Encounter | None = None
 
 
 def measure_travel(frame: Image.Image | np.ndarray, previous: PreparedScan | None, now: float) -> tuple[np.ndarray, Vec | None]:
@@ -44,7 +113,8 @@ def measure_travel(frame: Image.Image | np.ndarray, previous: PreparedScan | Non
     # Bound the work for 4K sources. Keep the same sampling grid on consecutive scans.
     small = rgb[::max(1, h // 360), ::max(1, w // 640), :3]
     gray = np.asarray(Image.fromarray(small).convert("L").resize((160, 90), Image.Resampling.BILINEAR))
-    if previous is None or previous.gray is None or not 0.08 <= now - previous.time <= 0.55:
+    if (previous is None or previous.gray is None or gray.shape != previous.gray.shape
+            or not 0.08 <= now - previous.time <= 0.55):
         return gray, None
     dx, dy, confidence = estimate_camera_flow(previous.gray, gray)
     return gray, (dx, dy) if confidence >= 0.16 else None
@@ -81,21 +151,30 @@ class RouteNavigator:
         self._detour_end = -math.inf
         self.blocked = False
         self._loop_attempts = 0
+        self._attempted: list[Vec] = []
 
     def avoid(self, now: float) -> Vec | None:
         """Keep the original obstacle on the minimap while moving around it."""
         return self._anchor if now < self._detour_end + 1.5 else None
 
-    def explore(self, mm: MinimapAnalysis, stamp: float, now: float) -> Vec:
+    def explore(self, mm: MinimapAnalysis, stamp: float, now: float, route: MapRoute | None = None) -> Vec:
         """Count each independent map reading once, irrespective of how often the HUD reuses it."""
-        if stamp == self._sample_time or now < self._change_after:
+        if stamp == self._sample_time:
+            return self.heading
+        if route is not None and route.heading is not None:
+            # Trust a calibrated route immediately on acquisition or before hitting a wall.
+            if not math.isfinite(self._sample_time) or clearance_in(route, self.heading) < 3:
+                self.heading = route.heading
+                self._sample_time = stamp
+                self._candidate = None
+                return self.heading
+        if now < self._change_after:
             return self.heading
         self._sample_time = stamp
-        target = self.bias
-        if mm.visible and mm.frontier_conf >= 0.12:
+        target = route.heading if route and route.heading else self.bias
+        if route is None and mm.visible and mm.frontier_conf >= 0.12:
             frontier = _unit(mm.frontier_dx, mm.frontier_dy)
-            # On the linear beach, darkness behind the player is often water or already cleared ground.
-            if _dot(frontier, frontier) > 0.5 and (not self.riverbank or _dot(frontier, self.bias) > 0.35):
+            if _dot(frontier, frontier) > 0.5:
                 target = frontier
         if _dot(target, self.heading) > 0.94:
             self._candidate = None
@@ -103,7 +182,7 @@ class RouteNavigator:
             # Choose movement directly. Rotating WASD through intermediate keys walks a semicircle.
             self.heading = target
             self._candidate = None
-            self._change_after = now + 0.70
+            self._change_after = now + (0.25 if route else 0.70)
         else:
             self._candidate = target
         return self.heading
@@ -135,8 +214,11 @@ class RouteNavigator:
         """Try two sides of the same obstruction, then briefly back out. Never rotate indefinitely."""
         if self.blocked:
             return Recovery((0.0, 0.0), self.stage, blocked=True)
+        route = sample.route if sample else None
         if now < self._detour_end:
-            return Recovery(self._detour, self.stage, self.stage == 1 and now < self._detour_end - 0.72)
+            if route is None or clearance_in(route, self._detour) >= 2:
+                return Recovery(self._detour, self.stage, route is None and self.stage == 1 and now < self._detour_end - 0.72)
+            self._detour_end = now
 
         moving, loop = self._check_motion(sample, now, speed)
         if moving:
@@ -146,6 +228,7 @@ class RouteNavigator:
             if now - self._progress_start >= 1.0:
                 self.stage = 0
                 self._anchor = None
+                self._attempted.clear()
             return None
         self._progress_start = None
         if self._stall_start is None:
@@ -173,8 +256,16 @@ class RouteNavigator:
         else:
             self._detour = (-x, -y)
             duration = 0.38
+        if route is not None:
+            detour = open_detour(route, self._anchor, self._attempted)
+            if detour is None:
+                self.blocked = True
+                return Recovery((0.0, 0.0), self.stage, blocked=True)
+            self._detour = detour
+            self._attempted.append(detour)
+            duration = min(0.65, 0.11 * clearance_in(route, detour))
         self.stage += 1
         self._detour_end = now + duration
-        self.heading = self.bias if self.riverbank else self._anchor
-        self._change_after = self._detour_end + 0.65
-        return Recovery(self._detour, self.stage, dodge=self.stage == 1)
+        self.heading = self._detour if route else self._anchor
+        self._change_after = self._detour_end + (0.0 if route else 0.65)
+        return Recovery(self._detour, self.stage, dodge=route is None and self.stage == 1)

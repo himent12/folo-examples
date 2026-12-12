@@ -3,8 +3,8 @@
 
 Architecture:
 - System-1 Micro (60–220+ Hz): `FoloOmniModel` (`OmniReflexRunner` + `CursorController`) owns
-  all real-time combat, kiting, AoE evasion, Dodge Roll, and Life Flask decisions with zero added
-  macro latency whenever enemies/hazards/projectiles are present.
+  combat and evasion. The Riverbank starter Monk also uses visual target tracking, melee range
+  and wall-aware movement so it can approach enemies even when the model misses them.
 - System-2 Campaign Macro (~4 Hz pixel scan): reads PoE2's top-right corner minimap frontier,
   orange doorway / blue waypoint / yellow quest `!` markers, death screen, open menus/dialogs,
   and high-value loot plates (ZERO game memory reading, ZERO DLL injection, ZERO hooking) to
@@ -27,24 +27,13 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from live_poe2_navigation import PreparedScan, RouteNavigator, measure_travel
+from live_poe2_navigation import PreparedScan, RouteNavigator, make_nav_control, measure_travel
+from live_poe2_path import plan_route
+from live_poe2_encounter import Encounter, observe, melee_command, urgent_evasion
 from live_poe2_vision_ui import UiFrameScan, UiWorldTarget, read_zone_header_ocr, scan_poe2_safety_fast, scan_poe2_ui_frame
 
 _CAMPAIGN_JSON = Path(__file__).resolve().with_name("poe2_campaign.json")
 DEFAULT_STATE_PATH = Path.home() / ".folo" / "poe2_campaign_state.json"
-
-_EMPTY_BUTTONS: dict[str, bool] = {
-    "move_w": False,
-    "move_a": False,
-    "move_s": False,
-    "move_d": False,
-    "primary_attack": False,
-    "secondary_skill": False,
-    "skill_burst": False,
-    "dodge_roll": False,
-    "life_flask": False,
-}
-
 
 def _norm_vec(dx: float, dy: float) -> tuple[float, float]:
     n = math.hypot(dx, dy)
@@ -61,19 +50,6 @@ def _finite(val: Any, default: float = 0.0) -> float:
         return f if math.isfinite(f) else default
     except (TypeError, ValueError):
         return default
-
-
-def _vec_to_wasd(dx: float, dy: float, deadzone: float = 0.25) -> dict[str, bool]:
-    out = dict(_EMPTY_BUTTONS)
-    if dy <= -deadzone:
-        out["move_w"] = True
-    elif dy >= deadzone:
-        out["move_s"] = True
-    if dx <= -deadzone:
-        out["move_a"] = True
-    elif dx >= deadzone:
-        out["move_d"] = True
-    return out
 
 
 @dataclass(frozen=True)
@@ -219,6 +195,7 @@ class CampaignMacroBrain:
         state_path: Path | None = None,
         enable_ocr: bool = False,
         scan_hz: float = 4.0,
+        starter_monk: bool = False,
         clock: Any = time.monotonic,
     ) -> None:
         self._steps = load_campaign_steps(campaign_path)
@@ -264,6 +241,9 @@ class CampaignMacroBrain:
         self._click_kind: str = ""
         self._navigation_active = True
         self._travel_sample: PreparedScan | None = None
+        self._starter_monk = starter_monk
+        self._encounter: Encounter | None = None
+        self._flask_at = 1.0
         self._nav = RouteNavigator(init_step.explore_bias, init_step.id == "a1_riverbank")
         self._was_moving: bool = False
         self._was_approaching_click: bool = False
@@ -277,6 +257,11 @@ class CampaignMacroBrain:
         self._ocr_pending: tuple[int, str | None] | None = None
         self._macro_state: str = "TOWN" if init_step.is_town else "EXPLORE"
         self._status_detail: str = init_step.objective
+
+    @property
+    def starter_monk(self) -> bool:
+        """Use the independent screen tracker for the starter Monk profile."""
+        return self._starter_monk
 
     @property
     def enabled(self) -> bool:
@@ -300,6 +285,8 @@ class CampaignMacroBrain:
             self._last_scan_t = -1e9
             self._last_scan = UiFrameScan()
         self._last_click_by_kind.clear()
+        self._encounter = None
+        self._flask_at = 1.0
         self._click_until = -1e9
         self._click_kind = ""
         self._reset_navigation()
@@ -322,6 +309,9 @@ class CampaignMacroBrain:
         with self._lock:
             if self._navigation_active != active or (disarmed and self._nav.blocked):
                 self._navigation_active = active
+                self._encounter = None
+                self._flask_at = 1.0
+                self._scan_gen += 1
                 if not self._nav.blocked or disarmed:
                     self._reset_navigation()
                     self._last_scan_t = -1e9
@@ -394,16 +384,15 @@ class CampaignMacroBrain:
     def format_objective_note(self) -> str:
         """Concise one-line HUD summary of the active campaign milestone & permanent reward."""
         with self._lock:
-            if self._nav.blocked:
+            if self._nav.blocked or (self._starter_monk and self._steps[self._idx].id == "a1_riverbank"):
                 return self._status_detail
             st = self._steps[self._idx]
             rew = f" · Reward: {st.permanent_reward}" if st.permanent_reward else ""
             return f"Act {st.act} · {st.zone_name}: {st.objective}{rew}"
 
     def _has_active_threat(self, tel: dict[str, Any]) -> bool:
-        hp = _finite(tel.get("hp_pct"), 1.0)
         risk = _finite(tel.get("cur_threat_risk"), 0.0)
-        if hp < 0.72 or risk >= 0.35:
+        if risk >= 0.35 or _finite(tel.get("hp_pct"), 1.0) < 0.72:
             return True
         raw_boxes = tel.get("cur_boxes")
         if isinstance(raw_boxes, (list, tuple)):
@@ -416,44 +405,6 @@ class CampaignMacroBrain:
                 if _finite(b.get("score"), 0.0) >= 0.34:
                     return True
         return False
-
-    def _make_nav_control(
-        self,
-        *,
-        dx: float,
-        dy: float,
-        cursor_mode: str,
-        aim_xy: tuple[float, float] | None = None,
-        click_lmb: bool = False,
-        dodge: bool = False,
-        pause_inputs: bool = False,
-        hero_xy: tuple[float, float] = (0.50, 0.46),
-    ) -> dict[str, Any]:
-        hx, hy = hero_xy
-        ndx, ndy = _norm_vec(dx, dy)
-        buttons = _vec_to_wasd(ndx, ndy)
-        buttons["primary_attack"] = bool(click_lmb)
-        buttons["dodge_roll"] = bool(dodge)
-        if aim_xy is not None:
-            ax, ay = max(0.06, min(0.94, aim_xy[0])), max(0.08, min(0.84, aim_xy[1]))
-        else:
-            ax = max(0.10, min(0.90, hx + ndx * 0.24))
-            ay = max(0.12, min(0.78, hy + ndy * 0.22))
-        ctrl: dict[str, Any] = {
-            "aim_x": round(ax, 4),
-            "aim_y": round(ay, 4),
-            "hero_x": round(hx, 4),
-            "hero_y": round(hy, 4),
-            "move_dx": round(ndx, 4),
-            "move_dy": round(ndy, 4),
-            "cursor_mode": cursor_mode,
-            "buttons": buttons,
-        }
-        if aim_xy is not None and cursor_mode == "nav_exit":
-            ctrl["interact"] = True
-        if pause_inputs:
-            ctrl["pause_inputs"] = True
-        return ctrl
 
     def _pulse_click(self, now: float, kind: str, cooldown_s: float, hold_s: float = 0.055) -> bool:
         """Hold LMB cleanly for `hold_s` (~55 ms) per click so 60+ Hz ticks never drop a UI/loot click."""
@@ -513,10 +464,14 @@ class CampaignMacroBrain:
             if not self._enabled:
                 return None
             now = float(self._clock())
-            due = (now - self._last_scan_t) >= self._scan_dt
-            avoid_dir = self._nav.avoid(now)
-            previous = self._travel_sample if self._was_moving else None
             step = self._steps[self._idx]
+            river = step.id == "a1_riverbank"
+            melee = self._starter_monk and river
+            due = (now - self._last_scan_t) >= (min(self._scan_dt, 0.11) if melee else self._scan_dt)
+            avoid_dir = self._nav.avoid(now)
+            heading = self._nav.heading
+            previous = self._travel_sample if self._was_moving or (melee and self._macro_state == "COMBAT") else None
+            encounter = self._encounter
             explore_bias = step.explore_bias
             enable_ocr = self._enable_ocr
             scan_gen = self._scan_gen
@@ -546,8 +501,20 @@ class CampaignMacroBrain:
         )
         if enable_ocr and async_ocr and not (full_scan.death_screen or full_scan.menu_open or full_scan.dialog_open):
             self._maybe_start_async_ocr(frame_pil_or_rgb, scan_gen)
-        gray, shift = measure_travel(frame_pil_or_rgb, previous, now)
-        return PreparedScan(scan_gen, full_scan, now, gray, shift)
+        route = None
+        if river:
+            prior = previous.route if previous and 0 < now - previous.time < 0.55 else None
+            route = plan_route(np.asarray(frame_pil_or_rgb), prior, heading, avoid_dir)
+        clear = not (full_scan.death_screen or full_scan.menu_open or full_scan.dialog_open)
+        seen = observe(frame_pil_or_rgb, det_boxes, now, encounter) if melee and clear else None
+        if seen is not None:
+            # The pin is fixed. Track the map moving beneath it, even when rain dominates the scene.
+            gray, shift = seen.gray, route.shift if route else None
+        else:
+            gray, shift = measure_travel(frame_pil_or_rgb, previous, now)
+            if route and route.shift is not None:
+                shift = route.shift
+        return PreparedScan(scan_gen, full_scan, now, gray, shift, route, seen)
 
     def scan_if_due(
         self,
@@ -603,7 +570,9 @@ class CampaignMacroBrain:
             if pending.generation != self._scan_gen:
                 return None
             self._last_scan = scan
+            self._encounter = pending.encounter
             if pending.gray is None:
+                self._travel_sample = None
                 # Immediate safety override: clear pending OCR debounce and resume full scanning once overlay closes.
                 self._last_scan_t = -1e9
                 self._ocr_cand_id = None
@@ -683,7 +652,11 @@ class CampaignMacroBrain:
 
         def _attach(ctrl_out: dict[str, Any] | None, state_name: str, detail: str, *, force_valid: bool = False, moving: bool = False) -> dict[str, Any]:
             if not moving and self._was_moving and state_name != "BLOCKED":
+                sample, heading = self._travel_sample, self._nav.heading
                 self._reset_navigation()
+                if state_name == "COMBAT":
+                    self._travel_sample = sample
+                    self._nav.heading = heading
             self._macro_state = state_name
             self._status_detail = detail
             self._was_moving = moving
@@ -692,6 +665,16 @@ class CampaignMacroBrain:
                 out["control"] = ctrl_out
             if force_valid:
                 out["recommendation_valid"] = True
+            if self._starter_monk and step.id == "a1_riverbank" and ctrl_out and not ctrl_out.get("pause_inputs"):
+                hp = _finite(tel.get("hp_pct"), 1.0)
+                if hp >= 0.80:
+                    self._flask_at = 1.0
+                if 0.0 < hp < 0.72 and hp <= self._flask_at - 0.14:
+                    ctrl_out["buttons"]["life_flask"] = True
+                    self._flask_at = hp
+                out["callout_banner"] = detail
+                if self._encounter is not None and now - self._encounter.time < 0.25:
+                    out["cur_boxes"] = self._encounter.overlay(tel.get("cur_boxes"))
             out["macro"] = {
                 "state": state_name,
                 "act": step.act,
@@ -704,7 +687,7 @@ class CampaignMacroBrain:
             return out
 
         def _blocked() -> dict[str, Any]:
-            ctrl = self._make_nav_control(
+            ctrl = make_nav_control(
                 dx=0.0, dy=0.0, cursor_mode="center_guard", pause_inputs=True, hero_xy=hero_xy,
             )
             return _attach(ctrl, "BLOCKED", "No progress · reposition and reset with Space in HUD", force_valid=True)
@@ -719,12 +702,12 @@ class CampaignMacroBrain:
                 self._respawn_primed = True
                 self._click_until = -1e9
                 self._click_kind = ""
-                ctrl = self._make_nav_control(
+                ctrl = make_nav_control(
                     dx=0.0, dy=0.0, cursor_mode="nav_respawn", aim_xy=scan.resurrect_pos, click_lmb=False, pause_inputs=True, hero_xy=hero_xy,
                 )
                 return _attach(ctrl, "RESPAWN", "Death detected · releasing combat inputs before respawn", force_valid=True, moving=False)
             pulse = self._pulse_click(now, "respawn", cooldown_s=1.50)
-            ctrl = self._make_nav_control(
+            ctrl = make_nav_control(
                 dx=0.0, dy=0.0, cursor_mode="nav_respawn", aim_xy=scan.resurrect_pos, click_lmb=pulse, hero_xy=hero_xy,
             )
             return _attach(ctrl, "RESPAWN", "Death detected · clicking Resurrect at Checkpoint", force_valid=True, moving=False)
@@ -736,14 +719,52 @@ class CampaignMacroBrain:
             self._click_kind = ""
             self._was_approaching_click = False
             st_nm = "MENU" if scan.menu_open else "DIALOG"
-            ctrl = self._make_nav_control(
+            ctrl = make_nav_control(
                 dx=0.0, dy=0.0, cursor_mode="center_guard", aim_xy=hero_xy, click_lmb=False, pause_inputs=True, hero_xy=hero_xy,
             )
             return _attach(ctrl, st_nm, f"{st_nm.title()} open · automated inputs paused", moving=False)
 
-        # 3. System-1 60+ Hz Combat Handoff (non-town zones): zero added latency, raw `FoloOmniModel` control!
-        if not step.is_town:
-            threat_now = self._has_active_threat(tel)
+        def _recover() -> dict[str, Any] | None:
+            if not self._navigation_active or not self._was_moving:
+                return None
+            recovery = self._nav.recovery(now, flow_spd, self._travel_sample)
+            if recovery is not None:
+                self._was_approaching_click = False
+                if recovery.blocked:
+                    return _blocked()
+                ux, uy = recovery.direction
+                ctrl = make_nav_control(
+                    dx=ux, dy=uy, cursor_mode="nav_unstuck", dodge=recovery.dodge, hero_xy=hero_xy,
+                )
+                return _attach(ctrl, "UNSTUCK", f"Obstacle recovery stage {recovery.stage}", force_valid=True, moving=True)
+            return None
+
+        # 3. Keep the reflex engine for urgent threats. A starter Monk only has a basic melee attack.
+        melee = self._starter_monk and step.id == "a1_riverbank"
+        route = self._travel_sample.route if self._travel_sample else None
+        if melee and (route is None or now - self._last_scan_t > 0.45):
+            ctrl = make_nav_control(dx=0, dy=0, cursor_mode="center_guard", pause_inputs=True)
+            return _attach(ctrl, "MAP WAIT", "No recent map · check corner map", force_valid=True)
+        if melee and not urgent_evasion(tel, self._encounter):
+            striking = self._macro_state == "COMBAT" and not self._was_moving
+            command = melee_command(self._encounter, now, hero_xy, route, striking)
+            if command is not None:
+                self._active_loot_key = None
+                self._click_until = -1e9
+                self._click_kind = ""
+                self._was_approaching_click = True
+                target, dx, dy, attack = command
+                walking = dx != 0 or dy != 0
+                if walking:
+                    if recovery := _recover():
+                        return recovery
+                    self._nav.heading = _norm_vec(dx, dy)
+                ctrl = make_nav_control(dx=dx, dy=dy, cursor_mode="melee_target", aim_xy=target.xy,
+                                              click_lmb=attack, hero_xy=hero_xy)
+                action = "Strike" if attack else ("Close distance" if walking else "Reacquire")
+                return _attach(ctrl, "COMBAT", f"{action} · {target.source}", force_valid=True, moving=walking)
+        elif not step.is_town:
+            threat_now = melee or self._has_active_threat(tel)
             if threat_now:
                 self._last_combat_t = now
             if threat_now or (now - self._last_combat_t) <= 0.45:
@@ -783,7 +804,7 @@ class CampaignMacroBrain:
                     self._was_approaching_click = True
                     click = False
                     mdx, mdy = lt.cx - hero_xy[0], lt.cy - hero_xy[1]
-                ctrl = self._make_nav_control(
+                ctrl = make_nav_control(
                     dx=mdx,
                     dy=mdy,
                     cursor_mode="nav_loot",
@@ -794,18 +815,8 @@ class CampaignMacroBrain:
                 return _attach(ctrl, "LOOT", f"Collecting {lt.label}", force_valid=True, moving=False)
             self._active_loot_key = None
 
-        # 5. Compare progress over distinct scans. Recovery never becomes the new route.
-        if self._navigation_active and self._was_moving:
-            recovery = self._nav.recovery(now, flow_spd, self._travel_sample)
-            if recovery is not None:
-                self._was_approaching_click = False
-                if recovery.blocked:
-                    return _blocked()
-                ux, uy = recovery.direction
-                ctrl = self._make_nav_control(
-                    dx=ux, dy=uy, cursor_mode="nav_unstuck", dodge=recovery.dodge, hero_xy=hero_xy,
-                )
-                return _attach(ctrl, "UNSTUCK", f"Obstacle recovery stage {recovery.stage}", force_valid=True, moving=True)
+        if recovery := _recover():
+            return recovery
 
         # 6. Town & Transition / Quest NPC navigation.
         npc_cands = [t for t in scan.targets if t.kind == "npc"]
@@ -826,7 +837,7 @@ class CampaignMacroBrain:
                 click = False
                 self._nav.heading = _norm_vec(npc.cx - hero_xy[0], npc.cy - hero_xy[1])
                 mdx, mdy = npc.cx - hero_xy[0], npc.cy - hero_xy[1]
-            ctrl = self._make_nav_control(
+            ctrl = make_nav_control(
                 dx=mdx,
                 dy=mdy,
                 cursor_mode="nav_exit",
@@ -838,30 +849,44 @@ class CampaignMacroBrain:
 
         self._was_approaching_click = False
 
+        if step.id == "a1_riverbank" and route:
+            if route.heading is None:
+                ctrl = make_nav_control(dx=0, dy=0, cursor_mode="center_guard", pause_inputs=True)
+                return _attach(ctrl, "MAP WAIT", "No clear route · check corner map", force_valid=True)
+            dx, dy = self._nav.explore(mm, self._last_scan_t, now, route)
+            target = self._encounter.target if self._encounter else None
+            if target and target.source == "approaching motion":
+                # Aim to reveal the monster's outline. Motion alone never authorizes a click.
+                ctrl = make_nav_control(dx=dx, dy=dy, cursor_mode="melee_target", aim_xy=target.xy, hero_xy=hero_xy)
+                return _attach(ctrl, "EXPLORE", "Inspecting movement", force_valid=True, moving=True)
+            aim = hero_xy[0] + 0.115 * dx, hero_xy[1] + 0.17 * dy
+            ctrl = make_nav_control(dx=dx, dy=dy, cursor_mode="nav_explore", hero_xy=hero_xy, aim_xy=aim)
+            return _attach(ctrl, "EXPLORE", f"Following open path · ({dx:+.1f}, {dy:+.1f})", force_valid=True, moving=True)
+
         if mm.has_exit_marker and not step.is_town:
             self._nav.heading = _norm_vec(mm.exit_dx, mm.exit_dy)
-            ctrl = self._make_nav_control(dx=self._nav.heading[0], dy=self._nav.heading[1], cursor_mode="nav_exit", hero_xy=hero_xy)
+            ctrl = make_nav_control(dx=self._nav.heading[0], dy=self._nav.heading[1], cursor_mode="nav_exit", hero_xy=hero_xy)
             return _attach(ctrl, "TRANSITION", f"Following zone exit marker ({step.zone_name})", force_valid=True, moving=True)
 
         if mm.has_quest_marker:
             self._nav.heading = _norm_vec(mm.quest_dx, mm.quest_dy)
-            ctrl = self._make_nav_control(dx=self._nav.heading[0], dy=self._nav.heading[1], cursor_mode="nav_exit", hero_xy=hero_xy)
+            ctrl = make_nav_control(dx=self._nav.heading[0], dy=self._nav.heading[1], cursor_mode="nav_exit", hero_xy=hero_xy)
             return _attach(ctrl, "TOWN" if step.is_town else "TRANSITION", "Following quest objective marker", force_valid=True, moving=True)
 
         if mm.has_waypoint_marker and step.is_town:
             self._nav.heading = _norm_vec(mm.waypoint_dx, mm.waypoint_dy)
-            ctrl = self._make_nav_control(dx=self._nav.heading[0], dy=self._nav.heading[1], cursor_mode="nav_exit", hero_xy=hero_xy)
+            ctrl = make_nav_control(dx=self._nav.heading[0], dy=self._nav.heading[1], cursor_mode="nav_exit", hero_xy=hero_xy)
             return _attach(ctrl, "TOWN", f"Heading to {step.zone_name} Waypoint", force_valid=True, moving=True)
 
         # 7. Default out-of-combat fog-of-war frontier exploration (or idle town hub safety).
         if step.is_town:
-            ctrl = self._make_nav_control(
+            ctrl = make_nav_control(
                 dx=0.0, dy=0.0, cursor_mode="center_guard", aim_xy=hero_xy, click_lmb=False, pause_inputs=True, hero_xy=hero_xy,
             )
             return _attach(ctrl, "TOWN", f"In {step.zone_name} · {step.objective}", force_valid=True, moving=False)
 
         dx, dy = self._nav.explore(mm, self._last_scan_t, now)
-        ctrl = self._make_nav_control(dx=dx, dy=dy, cursor_mode="nav_explore", hero_xy=hero_xy)
+        ctrl = make_nav_control(dx=dx, dy=dy, cursor_mode="nav_explore", hero_xy=hero_xy)
         return _attach(ctrl, "EXPLORE", f"Exploring {step.zone_name} · heading ({dx:+.2f}, {dy:+.2f})", force_valid=True, moving=True)
 
     def apply(
@@ -902,4 +927,5 @@ def build_macro_from_args(args: Any, *, clock: Any = time.monotonic) -> Campaign
         state_path=st_path,
         clock=clock,
         enable_ocr=bool(getattr(args, "campaign_ocr", False)),
+        starter_monk=getattr(args, "build", None) == "ice_strike_monk" and getattr(args, "move_style", None) != "click",
     )

@@ -1,0 +1,361 @@
+"""Live screen, model and input scheduling for the PoE2 HUD."""
+
+from __future__ import annotations
+
+import contextlib
+import threading
+import time
+from typing import Any, Callable
+
+import numpy as np
+
+from live_poe2_campaign import CampaignMacroBrain
+from live_poe2_capture import LiveSignalExtractor, ScreenCaptureSource, VideoFrameSource
+from live_poe2_control import DesktopController
+from live_poe2_rpc import AsyncInferenceWorker
+
+
+def _infer_flags_for_mode(mode: str, fast_actor_only: bool) -> tuple[bool, bool]:
+    m = (mode or "").lower()
+    if m == "reflex":
+        return False, True
+    if m == "fast" or fast_actor_only:
+        return True, False
+    return False, False
+
+
+def _fresh_model(worker: AsyncInferenceWorker, frame: Any, kwargs: dict[str, Any],
+                 captured_at: float, screen_active: bool) -> tuple[dict[str, Any] | None, Any]:
+    """Queue the newest observation without waiting for an older GPU call or acting on stale boxes."""
+    worker.submit(dict(kwargs, frame_pil=frame, captured_at=captured_at))
+    tel, imag, _, error, _ = worker.snapshot()
+    if error:
+        raise RuntimeError(error)
+    if tel is not None and 0.0 <= time.monotonic() - tel["captured_at"] <= 0.15:
+        return dict(tel, hp_pct=kwargs["hp_pct"], mana_pct=kwargs["mana_pct"]), imag
+    if not screen_active:
+        return None, None
+    # Current pixels still support steering and melee. Never replay an old policy command.
+    return dict(hp_pct=kwargs["hp_pct"], mana_pct=kwargs["mana_pct"], cur_boxes=[],
+                cur_threat_risk=0.0, recommendation_valid=False, screen_only=True), None
+
+
+class FastControlLoop:
+    """Dedicated 60+ Hz capture -> RPC -> control thread decoupled from GUI Pillow rendering."""
+
+    def __init__(
+        self,
+        source_factory: Callable[[], ScreenCaptureSource | VideoFrameSource],
+        client: Any,
+        controller: DesktopController,
+        *,
+        model_hz: float,
+        mode: str,
+        horizon: int,
+        sample_steps: int,
+        want_imagined_rgb: bool,
+        macro: CampaignMacroBrain | None = None,
+    ) -> None:
+        self._source_factory = source_factory
+        self._client = client
+        if hasattr(client, "mark_worker_owned"):
+            client.mark_worker_owned()
+        self._controller = controller
+        self._macro = macro
+        self._async: AsyncInferenceWorker | None = None
+        self._min_dt = (1.0 / model_hz) if model_hz > 0.0 else 0.0
+        self._lock = threading.Lock()
+        self._stop = False
+        self._stop_done = False
+        self._paused = False
+        self._reset_req = False
+        self._reset_gen = 0
+        self._rewound_gen = 0
+        self._mode = mode
+        self._horizon = horizon
+        self._sample_steps = sample_steps
+        self._want_imag = want_imagined_rgb
+        self._frame: Any = None
+        self._tel: dict[str, Any] | None = None
+        self._imag: Any = None
+        self._src_frame: Any = None
+        self._err: str | None = None
+        self._hz: float = 0.0
+        self._status_note: str = ""
+        self._eof = False
+        self._thread = threading.Thread(target=self._run, name="folo-60hz-loop", daemon=True)
+        self._thread.start()
+
+    def set_options(
+        self,
+        *,
+        mode: str | None = None,
+        horizon: int | None = None,
+        paused: bool | None = None,
+        want_imag: bool | None = None,
+    ) -> None:
+        with self._lock:
+            if mode is not None:
+                self._mode = mode
+            if horizon is not None:
+                self._horizon = horizon
+            if paused is not None:
+                if paused and not self._paused:
+                    # Invalidate any in-flight pre-pause RPC and reset transient macro timers/OCR debounce.
+                    self._reset_gen += 1
+                    if self._macro is not None:
+                        self._macro.reset_runtime()
+                    self._controller.release_all()
+                self._paused = paused
+            if want_imag is not None:
+                self._want_imag = want_imag
+
+    def request_reset(self) -> None:
+        with self._lock:
+            self._reset_gen += 1
+            self._reset_req = True
+            self._tel = None
+            self._imag = None
+            self._src_frame = None
+            self._err = None
+            self._hz = 0.0
+            self._controller.release_all()
+
+    def toggle_macro(self) -> bool:
+        """Atomically toggle `CampaignMacroBrain`, invalidate any in-flight tick, and release keys."""
+        with self._lock:
+            if self._macro is None:
+                return False
+            on = self._macro.toggle_enabled()
+            self._reset_gen += 1
+            self._controller.release_all()
+            return on
+
+    def advance_macro_step(self) -> None:
+        snap: tuple[int, str, list[str]] | None = None
+        with self._lock:
+            if self._macro is not None:
+                self._macro.advance_step(persist=False)
+                snap = self._macro.snapshot_progress()
+                self._reset_gen += 1
+                self._controller.release_all()
+        if snap is not None and self._macro is not None:
+            self._macro.persist_progress(*snap)
+
+    def prev_macro_step(self) -> None:
+        snap: tuple[int, str, list[str]] | None = None
+        with self._lock:
+            if self._macro is not None:
+                self._macro.prev_step(persist=False)
+                snap = self._macro.snapshot_progress()
+                self._reset_gen += 1
+                self._controller.release_all()
+        if snap is not None and self._macro is not None:
+            self._macro.persist_progress(*snap)
+
+    def consume_rewound_gen(self, last_seen: int) -> int:
+        with self._lock:
+            return self._rewound_gen if self._rewound_gen != last_seen else last_seen
+
+    def snapshot(self) -> tuple[Any, dict[str, Any] | None, Any, Any, str | None, float, str, bool]:
+        with self._lock:
+            return (
+                self._frame, self._controller.display_telemetry(self._tel), self._imag, self._src_frame,
+                self._err, self._hz, self._status_note, self._eof,
+            )
+
+    def stop(self) -> None:
+        with self._lock:
+            if self._stop_done:
+                return
+            self._stop_done = True
+            self._stop = True
+        self._controller.close()
+        self._thread.join(timeout=2.5)
+        if self._thread.is_alive() and hasattr(self._client, "terminate_process"):
+            self._client.terminate_process(wait_timeout=1.0)
+            self._thread.join(timeout=2.0)
+        if self._async is None and hasattr(self._client, "wait_or_terminate"):
+            self._client.wait_or_terminate(graceful_timeout=2.0)
+
+    def _run(self) -> None:
+        src = None
+        ext = LiveSignalExtractor()
+        ema_dt = 0.0
+        was_paused = False
+        last_video_frame: Any = None
+        try:
+            try:
+                src = self._source_factory()
+                if self._macro is not None and self._macro.starter_monk and not isinstance(src, VideoFrameSource):
+                    self._async = AsyncInferenceWorker(self._client, model_hz=30.0)
+                model_context = None
+            except Exception as exc:
+                msg = f"Capture init failed: {exc}"
+                with self._lock:
+                    self._err = msg
+                    self._status_note = msg
+                    self._eof = True
+                return
+            while True:
+                t_loop = time.perf_counter()
+                with self._lock:
+                    if self._stop:
+                        break
+                    paused = self._paused
+                    do_reset = self._reset_req
+                    self._reset_req = False
+                    job_gen = self._reset_gen
+                    mode = self._mode
+                    horizon = self._horizon
+                    steps = self._sample_steps
+                    want_imag = self._want_imag
+
+                self._controller.poll_global_hotkeys()
+                if do_reset:
+                    ext.reset()
+                    if self._macro is not None:
+                        self._macro.reset_runtime()
+                    ema_dt = 0.0
+                    last_video_frame = None
+                    self._controller.release_all()
+                    if self._async is None:
+                        with contextlib.suppress(Exception):
+                            self._client.reset()
+                if paused:
+                    was_paused = True
+                    self._controller.release_all()
+                    time.sleep(0.015)
+                    continue
+                if was_paused:
+                    was_paused = False
+                    if isinstance(src, VideoFrameSource):
+                        src.reset_clock()
+
+                try:
+                    captured_at = time.monotonic()
+                    fr = src.read_frame_realtime() if isinstance(src, VideoFrameSource) else src.read_frame()
+                    note = src.status_note
+                except Exception as exc:
+                    fr, note = None, f"Capture error: {exc}"
+                self._controller.set_target_hwnd(getattr(src, "target_hwnd", None))
+                if isinstance(src, VideoFrameSource) and src.consume_rewound():
+                    ext.reset()
+                    if self._macro is not None:
+                        self._macro.reset_runtime()
+                    ema_dt = 0.0
+                    last_video_frame = None
+                    with self._lock:
+                        self._rewound_gen += 1
+                        self._tel = None
+                        self._imag = None
+                        self._src_frame = None
+                        self._controller.release_all()
+                    with contextlib.suppress(Exception):
+                        self._client.reset()
+                if fr is None:
+                    if self._async is not None and model_context is not None:
+                        self._async.request_reset()
+                        model_context = None
+                    if self._macro is not None:
+                        self._macro.set_navigation_active(False)
+                    self._controller.release_all()
+                    if isinstance(src, VideoFrameSource) and not src.loop:
+                        with self._lock:
+                            self._eof = True
+                        break
+                    with self._lock:
+                        self._status_note = note
+                    time.sleep(0.01)
+                    continue
+                # Do not advance model state or re-infer on duplicate cached frames from real-time video replay.
+                if isinstance(src, VideoFrameSource) and fr is last_video_frame:
+                    time.sleep(0.004)
+                    continue
+                if isinstance(src, VideoFrameSource):
+                    last_video_frame = fr
+                # Publish captured frame immediately so the HUD viewport renders smoothly even during slow MPC.
+                with self._lock:
+                    if not self._stop:
+                        self._frame = fr
+                        self._status_note = note
+
+                try:
+                    fr_rgb = np.asarray(fr, dtype=np.uint8)
+                    hp, mana, act, flow, _ = ext.update(fr_rgb)
+                    fa, rx = _infer_flags_for_mode(mode, mode == "fast")
+                    t0 = time.perf_counter()
+                    infer_kw: dict[str, Any] = {
+                        "hp_pct": hp,
+                        "mana_pct": mana,
+                        "obs_action": act,
+                        "obs_flow": flow,
+                        "want_imagined_rgb": want_imag and mode == "mpc",
+                        "fast_actor_only": fa,
+                        "horizon": horizon,
+                        "sample_steps": steps,
+                    }
+                    if rx:
+                        infer_kw["reflex_only"] = True
+                    if self._async is not None and self._macro is not None:
+                        context = (job_gen, mode, horizon, self._controller.navigation_active, getattr(src, "target_hwnd", None))
+                        if context != model_context:
+                            if model_context is not None or do_reset:
+                                self._async.request_reset()
+                            model_context = context
+                        active = self._macro.enabled and self._macro.current_step.id == "a1_riverbank"
+                        tel, imag = _fresh_model(self._async, fr, infer_kw, captured_at, active)
+                    else:
+                        tel, imag = self._client.infer(fr, **infer_kw)
+                    pending_scan = None
+                    if self._macro is not None and isinstance(tel, dict):
+                        self._macro.set_navigation_active(self._controller.navigation_active,
+                                                          disarmed=self._controller.enabled and not self._controller.armed)
+                        det_boxes = tel.get("cur_boxes") if isinstance(tel.get("cur_boxes"), list) else None
+                        pending_scan = self._macro.prepare_scan(fr_rgb, det_boxes=det_boxes, async_ocr=True)
+                    dt = max(1e-4, time.perf_counter() - t0)
+                    ema_dt = dt if ema_dt <= 0.0 else (0.80 * ema_dt + 0.20 * dt)
+                    progress_to_save: tuple[int, str, list[str]] | None = None
+                    with self._lock:
+                        stale = (job_gen != self._reset_gen) or self._reset_req or self._stop or self._paused
+                        if not stale:
+                            if self._macro is not None:
+                                tel, progress_to_save = self._macro.commit_scan_and_decide(
+                                    pending_scan, tel, obs_flow_speed=flow,
+                                )
+                            self._frame = fr
+                            self._tel = tel
+                            self._imag = imag
+                            self._src_frame = fr
+                            self._err = None
+                            self._hz = 1.0 / ema_dt
+                            self._status_note = note
+                            if self._async is not None and time.monotonic() - captured_at > 0.15:
+                                self._controller.release_all()
+                            else:
+                                self._controller.apply(tel)
+                    if progress_to_save is not None and self._macro is not None:
+                        self._macro.persist_progress(*progress_to_save)
+                except Exception as exc:
+                    self._controller.release_all()
+                    with self._lock:
+                        stale = (job_gen != self._reset_gen) or self._reset_req or self._stop
+                        if not stale:
+                            self._frame = fr
+                            self._err = str(exc)
+                            self._status_note = note
+                    time.sleep(0.02)
+
+                if self._min_dt > 0.0:
+                    rem = self._min_dt - (time.perf_counter() - t_loop)
+                    if rem > 0.0005:
+                        time.sleep(rem)
+        finally:
+            self._controller.release_all()
+            if src is not None:
+                with contextlib.suppress(Exception):
+                    src.close()
+            if self._async is not None:
+                self._async.stop(join_timeout=1.0)
+            elif hasattr(self._client, "shutdown_rpc"):
+                self._client.shutdown_rpc()

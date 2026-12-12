@@ -144,7 +144,13 @@ def detect_menu_or_dialog(rgb: np.ndarray) -> tuple[bool, bool]:
     # Inventory / stash / vendor panels have large uniform dark-brown/slate grids with crisp golden/grey borders.
     panel_dark = float(((r_lum >= 0.04) & (r_lum <= 0.18) & (r_sat <= 0.08)).mean())
     r_std = float(r_lum.std())
-    menu_open = panel_dark >= 0.82 and r_std <= 0.055
+    # The blue-tinted beach is often as dark as an inventory. Preserve uniform slate detection
+    # and also look for the warm, framed header over the real, high-contrast inventory grid.
+    cool = float(((rp[:, :, 2] - rp[:, :, 0]) > 6 / 255).mean())
+    header = f[:max(1, int(h * 0.09)), int(w * 0.68):]
+    warm_header = float(((header[:, :, 0] - header[:, :, 2]) > 15 / 255).mean())
+    menu_open = (panel_dark >= 0.82 and r_std <= 0.055 and (cool < 0.72 or r_std < 0.018))
+    menu_open |= warm_header > 0.035 and cool < 0.60 and r_std > 0.055 and float((r_lum < 0.11).mean()) > 0.20
 
     # NPC dialog box: wide dark framed parchment/slate strip in lower-center above skill bar.
     dp = f[int(h * 0.62):int(h * 0.82), int(w * 0.24):int(w * 0.76)]

@@ -658,6 +658,9 @@ class DesktopController:
                     if not self._set_bind(kb.get(slot, ""), want_s) and not want_s:
                         release_ok = False
                 w_pri = _strict_bool(buttons.get("primary_attack"), False)
+                if w_pri and ctrl.get("cursor_mode") == "melee_target":
+                    # Hold off until the visible cursor actually reaches the target body.
+                    w_pri = math.dist(self._last_sent_cursor or cur_pos, (tx, ty)) <= 0.027 * rh
                 w_sec = _strict_bool(buttons.get("secondary_skill"), False)
                 if not self._set_bind(kb.get("primary_attack", "LMB"), w_pri) and not w_pri:
                     release_ok = False

@@ -465,23 +465,41 @@ python omni-poe2/scripts/live_poe2_hud.py \
 
 ### Two-Layer Campaign Macro-Brain (`poe2_campaign.json` + `live_poe2_vision_ui.py` + `live_poe2_campaign.py`)
 
-Pass `--campaign` (or `--act <1..6>` / `--campaign-step <id>`) to layer a lightweight ~4 Hz **Campaign Macro-Brain**
-on top of the 60+ Hz `FoloOmniModel` combat reflex loop (still strictly pure RGB screen pixels + opt-in user-space
-`SendInput` — zero memory reads, zero hooks):
+Pass `--campaign` (or `--act <1..6>` / `--campaign-step <id>`) to add campaign decisions to the
+`FoloOmniModel` reflex loop. The controller reads screen pixels and uses opt-in desktop input.
 
-- **Combat** takes over immediately for enemies, AoEs, projectiles, risk of at least 0.35 or health below 72%.
-  The controller keeps combat active for 0.45 seconds after the threat clears.
-- **Exploration** in `live_poe2_navigation.py` waits for two independent minimap readings to confirm a turn.
-  Riverbank exploration favors the existing northeast route and ignores dark sectors behind the Monk.
-  Quest, doorway and town waypoint markers can still guide the character off that heading.
-- **Recovery** checks camera displacement between scans for both stalls and movement that loops back.
-  `UNSTUCK` tries one side of the original obstacle, the other side, then a short backstep. After three failed
-  attempts, `BLOCKED` releases inputs. Disarm with **F8**, reposition manually, then press **F8** again to retry.
-  **Space** in the HUD also resets navigation. Map and camera readings are estimates, so a clear path isn't guaranteed.
-- **WASD cursor motion** in `live_poe2_motion.py` eases into turns between model frames. Each intermediate
-  move checks focus, the window bounds, manual override, kill keys and the age of the target (150 ms maximum).
-  Click-to-move, attacks and precise interactions keep direct targeting. Large live windows use one area reduction
-  before inference and HUD rendering when control is enabled and campaign OCR is off. Aim stays in native coordinates.
+#### The Riverbank with a starter Monk
+
+Use `--campaign-step a1_riverbank --build ice_strike_monk --level 1 --move-style wasd`.
+Keep the corner map visible and bind the basic attack to the left mouse button and life flask to **1**.
+Enemy mini life bars provide an additional cue. Control starts disarmed. **F8** arms or disarms,
+and **F9** or **Esc** releases controls. Keep the game in the foreground.
+
+- **Targeting** in `live_poe2_encounter.py` combines enemy boxes with overhead life bars and red body
+  outlines below a monster nameplate. It compensates for camera movement and aims at approaching motion
+  to check for a highlight. Motion alone cannot trigger an attack. A still, unhighlighted enemy without
+  a bar can be missed. The Monk approaches with WASD, stops in melee range and waits for the cursor
+  before attacking. The HUD reports the active cue. Low life triggers a flask independently of combat.
+- **Exploration** in `live_poe2_path.py` locates the orange player pin, traces nearby walls and searches
+  connected floor in all eight directions. It penalizes recent ground and checks diagonal corners.
+  A missing pin or unusable path shows `MAP WAIT` and releases movement. The map gives a local route.
+  Reaching a quest or finishing the zone still depends on exploration.
+- **Scheduling** in `live_poe2_loop.py` keeps live capture and input separate from the model worker
+  for this profile. The controller checks the screen for menus each tick and scans for enemies and
+  walls about eight times per second. It discards model results more than 150 ms old and uses current
+  screen cues while a new result is pending. Video playback never dispatches desktop input.
+
+#### Campaign controls
+
+- **Combat** in other zones and profiles passes through to the reflex controller when enemies,
+  projectiles, hazards, high risk or low life are detected. The usual hold time is 0.45 seconds.
+- **Recovery** in `live_poe2_navigation.py` checks map or camera displacement for stalls and loops.
+  `UNSTUCK` uses open detours when the wall map is available. After three failed attempts, `BLOCKED`
+  releases inputs. Disarm with **F8**, reposition manually, then press **F8** again to retry.
+  **Space** in the HUD also resets navigation.
+- **WASD cursor motion** in `live_poe2_motion.py` eases into turns and starter Monk attacks.
+  Each intermediate move checks focus, window bounds, manual override, kill keys and target age.
+  Precision interactions use direct targeting. Aim stays in native window coordinates.
 - **Loot, respawn and menus** use the existing 2.2 second timeout for unreachable Unique, Rare and Currency
   loot, click *Resurrect at Checkpoint* on death screens and pause inputs on inventory, passive or dialog panels.
 - **Acts 1–3 Zone Route & Permanent Bonuses (+ Act 4 & Acts 5–6 Transition Milestones):** Tracks detailed zone-by-zone
