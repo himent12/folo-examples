@@ -16,7 +16,9 @@ ZERO game process memory reading, ZERO DLL injection, ZERO anti-cheat bypass.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import contextlib
+import json
 import math
 import os
 import sys
@@ -30,6 +32,7 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+from live_poe2_window import WindowFrameStream  # noqa: E402
 from live_poe2_loop import FastControlLoop, _infer_flags_for_mode  # noqa: E402
 from live_poe2_build import (  # noqa: E402
     get_build,
@@ -141,17 +144,52 @@ def format_build_note(build: dict[str, Any] | None, level: int = 45) -> str:
     return f"Build: {name} (Lv{level}) \u00b7 Tree: {tree}" if tree else f"Build: {name}"
 
 
-def _make_source(args: argparse.Namespace) -> ScreenCaptureSource | VideoFrameSource:
+def _make_source(args: argparse.Namespace) -> ScreenCaptureSource | VideoFrameSource | WindowFrameStream:
     if args.video:
         return VideoFrameSource(args.video, loop=not args.no_loop)
     if args.region:
         return ScreenCaptureSource(region=parse_region_arg(args.region))
     if args.monitor is not None:
         return ScreenCaptureSource(monitor=args.monitor)
-    return ScreenCaptureSource(
+    source = WindowFrameStream if getattr(args, "native_window", False) else ScreenCaptureSource
+    return source(
         window=args.window or "Path of Exile 2",
         compact=bool(args.enable_control and not args.campaign_ocr),
     )
+
+
+class PolicyAudit:
+    """Measure raw policy diversity on distinct inference calls before any campaign override."""
+
+    def __init__(self) -> None:
+        self.actions: Counter[str] = Counter()
+        self.invalid = 0
+        self.longest_run = self._run = 0
+        self._last = None
+
+    def update(self, tel: dict[str, Any]) -> None:
+        """Count one model result. Invalid outputs and resets break a streak."""
+        action = tel.get("chosen_action_name")
+        if not tel.get("recommendation_valid", True) or not isinstance(action, str) or not action:
+            self.invalid += 1
+            self._last = None
+            return
+        self.actions[action] += 1
+        self._run = self._run + 1 if self._last == action and tel.get("tick_idx") != 0 else 1
+        self._last = action
+        self.longest_run = max(self.longest_run, self._run)
+
+    def report(self) -> dict[str, Any]:
+        """Return the action histogram and entropy in bits, excluding rejected outputs."""
+        n = sum(self.actions.values())
+        return {
+            "valid": n,
+            "invalid": self.invalid,
+            "actions": dict(self.actions),
+            "longest_run": self.longest_run,
+            "dominant_fraction": max(self.actions.values(), default=0) / n if n else None,
+            "entropy_bits": sum((k / n) * math.log2(n / k) for k in self.actions.values()) if n else None,
+        }
 
 
 def run_headless(
@@ -168,6 +206,7 @@ def run_headless(
         raise SystemExit(f"--headless-out cannot overwrite input --video file: {args.headless_out}")
     src = source if source is not None else VideoFrameSource(args.video, loop=False)
     rec: Mp4Recorder | None = recorder
+    audit = PolicyAudit() if getattr(args, "policy_audit", False) else None
     mode = getattr(args, "mode", None) or ("fast" if getattr(args, "fast_actor_only", False) else "mpc")
     build = get_build(getattr(args, "build", None)) if getattr(args, "build", None) else None
     build_note = format_build_note(build, int(getattr(args, "level", 45) or 45))
@@ -212,6 +251,8 @@ def run_headless(
                 if rx:
                     infer_kw["reflex_only"] = True
                 tel, imag = client.infer(frame, **infer_kw)
+                if audit is not None:
+                    audit.update(tel)
                 if macro is not None:
                     tel = macro.apply(fr_rgb, tel, obs_flow_speed=flow)
                 infer_frame = frame
@@ -240,6 +281,8 @@ def run_headless(
                 rec.close()
         finally:
             src.close()
+    if audit is not None:
+        print(json.dumps({"policy_audit": audit.report()}, sort_keys=True), flush=True)
     if recorder is None and rec is not None:
         print(f"Saved headless live Co-Pilot HUD ({rec.frames} frames @ {out_fps} FPS) -> {args.headless_out}", flush=True)
 
@@ -287,8 +330,9 @@ def run_no_gui(args: argparse.Namespace, client: LiveEngineClient) -> None:
                     ctrl = tel.get("control") if isinstance(tel.get("control"), dict) else {}
                     md = tel.get("macro") if isinstance(tel.get("macro"), dict) else None
                     m_tag = f" | MACRO={md.get('state', '-')}" if md else ""
+                    sensor = "SCREEN ONLY" if tel.get("screen_only") else f"DET {tel.get('detect_ms', 0.0):4.1f}ms"
                     print(
-                        f"[tick {tel.get('tick_idx', 0):5d}] {hz:5.1f} Hz | DET {tel.get('detect_ms', 0.0):4.1f}ms | "
+                        f"[tick {tel.get('tick_idx', 0):5d}] {hz:5.1f} Hz | {sensor} | "
                         f"{tel.get('chosen_action_name', '-'):15s} | aim=({ctrl.get('aim_x', 0.5):.2f},{ctrl.get('aim_y', 0.46):.2f})"
                         f"{m_tag} | {controller.status_label}",
                         flush=True,
@@ -523,6 +567,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Real-Time 60+ Hz FOLO-Omni PoE2 Co-Pilot HUD, Controller & Build Advisor."
     )
     for flag, kw in (
+        ("--native-window", dict(action="store_true", help="Use Windows Graphics Capture on a borderless game window")),
         ("--window", dict(default=None, help="Window title substring (default: 'Path of Exile 2')")),
         ("--monitor", dict(type=int, default=None, help="Monitor index (1-based)")),
         ("--region", dict(default=None, help="Screen region x,y,w,h")),
@@ -538,6 +583,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ("--tensor-cores", dict(action="store_true")),
         ("--full-encode-prior", dict(action="store_true")),
         ("--mode", dict(choices=["reflex", "hybrid", "fast", "mpc"], default=None, help="Engine mode (reflex/hybrid=60+ Hz)")),
+        ("--enemy-proposals", dict(action="store_true", help="Allow motion-confirmed weak enemy boxes on the Riverbank (requires a matching engine)")),
         ("--reflex-stride", dict(type=int, default=15, help="System-2 world-model refresh period in hybrid mode")),
         ("--horizon", dict(type=int, default=2, choices=[1, 2, 3, 4])),
         ("--sample-steps", dict(type=int, default=2, choices=[1, 2, 3, 4, 5, 6, 7, 8])),
@@ -547,6 +593,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ("--out-fps", dict(type=int, default=0, help="Override headless MP4 output FPS (0 = match input video)")),
         ("--record", dict(type=Path, default=None)),
         ("--headless-out", dict(type=Path, default=None)),
+        ("--policy-audit", dict(action="store_true", help="Report action diversity before campaign overrides on headless video replay")),
         ("--max-frames", dict(type=int, default=0)),
         ("--enable-control", dict(action="store_true", help="Enable opt-in Windows SendInput control (disarmed until F8)")),
         ("--move-style", dict(choices=["wasd", "click"], default=None, help="Movement style for live control")),
@@ -635,6 +682,10 @@ def validate_cli_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> 
             parse_region_arg(args.region)
         except ValueError as exc:
             ap.error(str(exc))
+    if args.policy_audit and args.headless_out is None:
+        ap.error("--policy-audit requires --headless-out")
+    if args.native_window and (args.monitor is not None or args.region is not None or args.video):
+        ap.error("--native-window requires a window source")
     if args.enable_control and (args.monitor is not None or args.region is not None):
         ap.error("--enable-control requires --window <title> capture so inputs are bound strictly to the captured window")
     if args.monitor is not None and args.monitor < 1:

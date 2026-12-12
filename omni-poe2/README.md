@@ -480,14 +480,31 @@ and **F9** or **Esc** releases controls. Keep the game in the foreground.
   to check for a highlight. Motion alone cannot trigger an attack. A still, unhighlighted enemy without
   a bar can be missed. The Monk approaches with WASD, stops in melee range and waits for the cursor
   before attacking. The HUD reports the active cue. Low life triggers a flask independently of combat.
+- **Weak predictions** are opt-in with `--enemy-proposals` and require a matching engine build.
+  Only class 1 gets the lower 0.14 cutoff. The engine separates candidates at or below 0.25 from
+  the usual boxes before scoring risk or actions. The Monk checks for independent nearby motion
+  before using one. A proposal by itself never triggers a strike.
 - **Exploration** in `live_poe2_path.py` locates the orange player pin, traces nearby walls and searches
-  connected floor in all eight directions. It penalizes recent ground and checks diagonal corners.
+  connected floor in all eight directions. The planner carries its destination across map scrolls,
+  uses rock texture to close gaps hidden by the pin and checks single-file openings before stopping.
+  It penalizes recent ground and checks diagonal corners.
   A missing pin or unusable path shows `MAP WAIT` and releases movement. The map gives a local route.
   Reaching a quest or finishing the zone still depends on exploration.
 - **Scheduling** in `live_poe2_loop.py` keeps live capture and input separate from the model worker
   for this profile. The controller checks the screen for menus each tick and scans for enemies and
   walls about eight times per second. It discards model results more than 150 ms old and uses current
-  screen cues while a new result is pending. Video playback never dispatches desktop input.
+  screen cues while a new result is pending. The header distinguishes screen-only fallback from
+  model age. The frequency is the control loop rate. Video playback never dispatches desktop input.
+- **Windows capture** is optional. Install `windows-capture==2.0.1` and `opencv-python` for
+  `--native-window` in Windowed Fullscreen. The source in `live_poe2_window.py` binds one window
+  handle, preserves the original capture timestamp and discards old frames. It releases control
+  on capture loss or a client-size mismatch. Restart the HUD if the game replaces its window.
+  If the HUD often shows `SCREEN ONLY`, try a 60 FPS foreground cap and check the game frame
+  counter. The HUD does not change game settings.
+- **Policy evaluation** with `--video <clip> --headless-out <output.mp4> --policy-audit` prints
+  a JSON action histogram, longest repeated action, dominant share and entropy in bits. It counts
+  distinct inference calls before campaign overrides and excludes invalid recommendations from
+  the histogram. A single repeated action has zero entropy. Use labeled observations to evaluate accuracy.
 
 #### Campaign controls
 

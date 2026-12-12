@@ -452,6 +452,7 @@ class CampaignMacroBrain:
         det_boxes: list[dict[str, Any]] | None = None,
         *,
         async_ocr: bool = False,
+        enemy_proposals: list[dict[str, Any]] | None = None,
     ) -> PreparedScan | None:
         """Run lock-free per-tick safety check (<0.4 ms) and ~4 Hz full pixel scan without mutating state.
 
@@ -506,6 +507,12 @@ class CampaignMacroBrain:
             prior = previous.route if previous and 0 < now - previous.time < 0.55 else None
             route = plan_route(np.asarray(frame_pil_or_rgb), prior, heading, avoid_dir)
         clear = not (full_scan.death_screen or full_scan.menu_open or full_scan.dialog_open)
+        # Proposals never reach UI, policy, or threat scoring. Only the starter's
+        # camera-compensated matcher can promote them to targets.
+        if melee and clear and isinstance(enemy_proposals, list):
+            weak = [b for b in enemy_proposals if isinstance(b, dict) and b.get("class_id") == 1
+                    and isinstance(b.get("score"), (int, float)) and 0.14 <= b["score"] <= 0.25]
+            det_boxes = (det_boxes or []) + weak
         seen = observe(frame_pil_or_rgb, det_boxes, now, encounter) if melee and clear else None
         if seen is not None:
             # The pin is fixed. Track the map moving beneath it, even when rain dominates the scene.
@@ -855,7 +862,8 @@ class CampaignMacroBrain:
                 return _attach(ctrl, "MAP WAIT", "No clear route · check corner map", force_valid=True)
             dx, dy = self._nav.explore(mm, self._last_scan_t, now, route)
             target = self._encounter.target if self._encounter else None
-            if target and target.source == "approaching motion":
+            if (target and target.source == "approaching motion"
+                    and ((target.xy[0] - hero_xy[0]) * dx + (target.xy[1] - hero_xy[1]) * dy) > 0):
                 # Aim to reveal the monster's outline. Motion alone never authorizes a click.
                 ctrl = make_nav_control(dx=dx, dy=dy, cursor_mode="melee_target", aim_xy=target.xy, hero_xy=hero_xy)
                 return _attach(ctrl, "EXPLORE", "Inspecting movement", force_valid=True, moving=True)
@@ -900,7 +908,7 @@ class CampaignMacroBrain:
         if not isinstance(tel, dict):
             return tel
         det_boxes = tel.get("cur_boxes") if isinstance(tel.get("cur_boxes"), list) else None
-        pending = self.prepare_scan(frame_pil_or_rgb, det_boxes=det_boxes)
+        pending = self.prepare_scan(frame_pil_or_rgb, det_boxes=det_boxes, enemy_proposals=tel.get("enemy_proposals"))
         out, to_save = self.commit_scan_and_decide(pending, tel, obs_flow_speed=obs_flow_speed)
         if to_save is not None:
             self.persist_progress(*to_save)

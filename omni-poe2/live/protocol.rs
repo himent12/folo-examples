@@ -187,6 +187,9 @@ pub struct LiveTickResponse {
     pub observed_flow_speed: f32,
     pub used_prior: bool,
     pub cur_boxes: Vec<LiveBoxOut>,
+    /// Weak class-1 detections for independent pixel confirmation only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enemy_proposals: Vec<LiveBoxOut>,
     pub fut_boxes: Vec<LiveBoxOut>,
     pub chosen_action_id: u32,
     pub chosen_action_name: String,

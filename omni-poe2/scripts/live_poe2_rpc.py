@@ -158,6 +158,7 @@ def resolve_engine_cmd(args: argparse.Namespace) -> list[str]:
     cmd.extend(
         f for f, on in (
             ("--f16", args.f16),
+            ("--enemy-proposals", bool(getattr(args, "enemy_proposals", False))),
             ("--tensor-cores", args.tensor_cores),
             ("--full-encode-prior", args.full_encode_prior),
             ("--no-imagined-rgb", bool(getattr(args, "no_imagined_rgb", False))),
@@ -516,7 +517,7 @@ class AsyncInferenceWorker:
                         if self._pending is not None:
                             if self._min_interval <= 0.0 or last_infer_start is None:
                                 break
-                            wait_s = (last_infer_start + self._min_interval) - time.monotonic()
+                            wait_s = (last_infer_start + self._min_interval) - time.perf_counter()
                             if wait_s <= 0.0:
                                 break
                             self._cond.wait(timeout=min(wait_s, 0.2))
@@ -549,7 +550,7 @@ class AsyncInferenceWorker:
                                     self._hz = 0.0
                     elif job is not None:
                         frame_pil: Image.Image = job["frame_pil"]
-                        last_infer_start = time.monotonic()
+                        last_infer_start = time.perf_counter()
                         hp, mana, act, flow, _ = self._ext.update(np.asarray(frame_pil, dtype=np.uint8))
                         t0 = time.perf_counter()
                         infer_kw: dict[str, Any] = {

@@ -18,6 +18,20 @@ use super::{LiveInferParams, LiveMode, LiveSession, LiveSessionOptions, parse_li
 use crate::{CLASS_NAMES, NUM_ACTIONS, NUM_CLASSES, action_space};
 
 #[test]
+fn weak_enemies_are_opt_in_and_separate_from_threat_scoring() {
+    use folo_vision::{boxes::Xyxy, nms::Detection};
+    let cmd = ["--stdin-frames".into(), "--enemy-proposals".into()];
+    assert!(parse_live_cli(&cmd).unwrap().enemy_proposals);
+    assert!(!parse_live_cli(&cmd[..1]).unwrap().enemy_proposals);
+    let enemy = |score| Detection { class: 1, score, bbox: Xyxy::new(1.0, 1.0, 8.0, 8.0) };
+    let mut dets = vec![enemy(0.65), enemy(0.25), enemy(0.16)];
+    let weak = super::session::split_proposals(&mut dets, 32.0, 32.0);
+    assert_eq!(dets.len(), 1);
+    assert_eq!(dets[0].score, 0.65);
+    assert_eq!(weak.iter().map(|b| b.score).collect::<Vec<_>>(), vec![0.25, 0.16]);
+}
+
+#[test]
 fn live_cli_flag_validation_accepts_valid_and_rejects_bad_ranges_or_unknown() {
     let ok_stdin: Vec<String> = [
         "--work-dir",

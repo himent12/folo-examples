@@ -200,6 +200,15 @@ class LiveSignalExtractor:
         self.prev_mana = 0.80
         self.prev_spd = 0.0
 
+    def read_orbs(self, rgb: np.ndarray) -> tuple[float, float]:
+        """Refresh health on every capture without doing motion work for skipped inference frames."""
+        hp, mana, life_vis, mana_vis = parse_poe2_hud_orbs(rgb)
+        if life_vis:
+            self.prev_hp = hp
+        if mana_vis:
+            self.prev_mana = mana
+        return self.prev_hp, self.prev_mana
+
     def update(self, rgb: np.ndarray) -> tuple[float, float, int, float, bool]:
         hp_r, mana_r, life_vis, mana_vis = parse_poe2_hud_orbs(rgb)
         hp = hp_r if life_vis else self.prev_hp

@@ -60,6 +60,7 @@ const LIVE_BOOL_FLAGS: &[&str] = &[
     "--stdin-frames",
     "--fast-actor-only",
     "--no-imagined-rgb",
+    "--enemy-proposals",
 ];
 
 /// Execution mode for `omni-poe2 live`.
@@ -110,6 +111,8 @@ pub struct LiveCliConfig {
     pub out_subdir: String,
     pub mode: LiveMode,
     pub reflex_stride: usize,
+    /// Report weak enemy candidates separately from actionable detections.
+    pub enemy_proposals: bool,
     pub horizon: usize,
     pub sample_steps: usize,
     pub benchmark_ticks: usize,
@@ -186,6 +189,7 @@ pub fn parse_live_cli(args: &[String]) -> Result<LiveCliConfig, Box<dyn std::err
         stdin_frames,
         fast_actor_only: mode == LiveMode::FastActor,
         no_imagined_rgb: has_flag(args, "--no-imagined-rgb"),
+        enemy_proposals: has_flag(args, "--enemy-proposals"),
     })
 }
 
@@ -290,6 +294,7 @@ pub fn run_live(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             precision,
             default_mode: cli.mode,
             reflex_stride: cli.reflex_stride,
+            enemy_proposals: cli.enemy_proposals,
             default_horizon: cli.horizon,
             default_sample_steps: cli.sample_steps,
             default_fast_actor_only: cli.fast_actor_only,

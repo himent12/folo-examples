@@ -13,6 +13,7 @@ from live_poe2_campaign import CampaignMacroBrain
 from live_poe2_capture import LiveSignalExtractor, ScreenCaptureSource, VideoFrameSource
 from live_poe2_control import DesktopController
 from live_poe2_rpc import AsyncInferenceWorker
+from live_poe2_window import WindowFrameStream
 
 
 def _infer_flags_for_mode(mode: str, fast_actor_only: bool) -> tuple[bool, bool]:
@@ -28,16 +29,18 @@ def _fresh_model(worker: AsyncInferenceWorker, frame: Any, kwargs: dict[str, Any
                  captured_at: float, screen_active: bool) -> tuple[dict[str, Any] | None, Any]:
     """Queue the newest observation without waiting for an older GPU call or acting on stale boxes."""
     worker.submit(dict(kwargs, frame_pil=frame, captured_at=captured_at))
-    tel, imag, _, error, _ = worker.snapshot()
+    tel, imag, _, error, model_hz = worker.snapshot()
     if error:
         raise RuntimeError(error)
-    if tel is not None and 0.0 <= time.monotonic() - tel["captured_at"] <= 0.15:
-        return dict(tel, hp_pct=kwargs["hp_pct"], mana_pct=kwargs["mana_pct"]), imag
+    age = time.perf_counter() - tel["captured_at"] if tel is not None else float("inf")
+    if tel is not None and 0.0 <= age <= 0.15:
+        return dict(tel, hp_pct=kwargs["hp_pct"], mana_pct=kwargs["mana_pct"],
+                    model_age_ms=1000 * age, model_hz=model_hz), imag
     if not screen_active:
         return None, None
     # Current pixels still support steering and melee. Never replay an old policy command.
     return dict(hp_pct=kwargs["hp_pct"], mana_pct=kwargs["mana_pct"], cur_boxes=[],
-                cur_threat_risk=0.0, recommendation_valid=False, screen_only=True), None
+                cur_threat_risk=0.0, recommendation_valid=False, screen_only=True, model_hz=model_hz), None
 
 
 class FastControlLoop:
@@ -45,7 +48,7 @@ class FastControlLoop:
 
     def __init__(
         self,
-        source_factory: Callable[[], ScreenCaptureSource | VideoFrameSource],
+        source_factory: Callable[[], ScreenCaptureSource | VideoFrameSource | WindowFrameStream],
         client: Any,
         controller: DesktopController,
         *,
@@ -181,7 +184,7 @@ class FastControlLoop:
     def _run(self) -> None:
         src = None
         ext = LiveSignalExtractor()
-        ema_dt = 0.0
+        prev_loop = ema_dt = 0.0
         was_paused = False
         last_video_frame: Any = None
         try:
@@ -216,7 +219,7 @@ class FastControlLoop:
                     ext.reset()
                     if self._macro is not None:
                         self._macro.reset_runtime()
-                    ema_dt = 0.0
+                    prev_loop = ema_dt = 0.0
                     last_video_frame = None
                     self._controller.release_all()
                     if self._async is None:
@@ -233,8 +236,10 @@ class FastControlLoop:
                         src.reset_clock()
 
                 try:
-                    captured_at = time.monotonic()
+                    captured_at = time.perf_counter()
                     fr = src.read_frame_realtime() if isinstance(src, VideoFrameSource) else src.read_frame()
+                    if isinstance(src, WindowFrameStream) and src.last_captured_at is not None:
+                        captured_at = src.last_captured_at
                     note = src.status_note
                 except Exception as exc:
                     fr, note = None, f"Capture error: {exc}"
@@ -243,7 +248,7 @@ class FastControlLoop:
                     ext.reset()
                     if self._macro is not None:
                         self._macro.reset_runtime()
-                    ema_dt = 0.0
+                    prev_loop = ema_dt = 0.0
                     last_video_frame = None
                     with self._lock:
                         self._rewound_gen += 1
@@ -282,9 +287,13 @@ class FastControlLoop:
 
                 try:
                     fr_rgb = np.asarray(fr, dtype=np.uint8)
-                    hp, mana, act, flow, _ = ext.update(fr_rgb)
+                    if self._async is not None:
+                        # The worker derives action and flow from consecutive dispatched frames.
+                        hp, mana = ext.read_orbs(fr_rgb)
+                        act, flow = 0, None
+                    else:
+                        hp, mana, act, flow, _ = ext.update(fr_rgb)
                     fa, rx = _infer_flags_for_mode(mode, mode == "fast")
-                    t0 = time.perf_counter()
                     infer_kw: dict[str, Any] = {
                         "hp_pct": hp,
                         "mana_pct": mana,
@@ -312,8 +321,11 @@ class FastControlLoop:
                         self._macro.set_navigation_active(self._controller.navigation_active,
                                                           disarmed=self._controller.enabled and not self._controller.armed)
                         det_boxes = tel.get("cur_boxes") if isinstance(tel.get("cur_boxes"), list) else None
-                        pending_scan = self._macro.prepare_scan(fr_rgb, det_boxes=det_boxes, async_ocr=True)
-                    dt = max(1e-4, time.perf_counter() - t0)
+                        pending_scan = self._macro.prepare_scan(
+                            fr_rgb, det_boxes=det_boxes, async_ocr=True, enemy_proposals=tel.get("enemy_proposals"),
+                        )
+                    dt = max(1e-4, t_loop - prev_loop) if prev_loop else 0.0
+                    prev_loop = t_loop
                     ema_dt = dt if ema_dt <= 0.0 else (0.80 * ema_dt + 0.20 * dt)
                     progress_to_save: tuple[int, str, list[str]] | None = None
                     with self._lock:
@@ -328,9 +340,10 @@ class FastControlLoop:
                             self._imag = imag
                             self._src_frame = fr
                             self._err = None
-                            self._hz = 1.0 / ema_dt
+                            self._hz = 1.0 / ema_dt if ema_dt else 0.0
                             self._status_note = note
-                            if self._async is not None and time.monotonic() - captured_at > 0.15:
+                            oldest = min(captured_at, (tel or {}).get("captured_at", captured_at))
+                            if self._async is not None and time.perf_counter() - oldest > 0.15:
                                 self._controller.release_all()
                             else:
                                 self._controller.apply(tel)

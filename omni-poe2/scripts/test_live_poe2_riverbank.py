@@ -13,10 +13,11 @@ from PIL import Image
 from live_poe2_campaign import CampaignMacroBrain, build_macro_from_args
 from live_poe2_control import ControllerConfig, DesktopController
 from live_poe2_encounter import Encounter, Target, melee_command, observe, urgent_evasion
+from live_poe2_hud import PolicyAudit
 from live_poe2_loop import FastControlLoop, _fresh_model
 from live_poe2_navigation import RouteNavigator
 from live_poe2_path import MapRoute, _path, clearance_in, open_detour, plan_route
-from live_poe2_vision_ui import MinimapAnalysis, detect_menu_or_dialog
+from live_poe2_vision_ui import MinimapAnalysis, detect_menu_or_dialog, scan_poe2_safety_fast
 from test_live_poe2_campaign import _FakeClock, _make_tel
 from test_live_poe2_control_and_build import DummyInputBackend
 
@@ -38,7 +39,33 @@ def with_bar(x: int, y: int) -> np.ndarray:
     return a
 
 
+class PolicyAuditTests(unittest.TestCase):
+    def test_invalid_outputs_break_runs_and_never_inflate_diversity(self) -> None:
+        audit = PolicyAudit()
+        self.assertIsNone(audit.report()["entropy_bits"])
+        for action in ("Roll", "Roll", None, "Roll", "Hold", "Hold", "Hold"):
+            audit.update(dict(chosen_action_name=action or "Other", recommendation_valid=bool(action)))
+        self.assertEqual(audit.report(), dict(valid=6, invalid=1, actions={"Roll": 3, "Hold": 3},
+                                              longest_run=3, dominant_fraction=0.5, entropy_bits=1.0))
+
+
 class RiverbankMapTests(unittest.TestCase):
+    def test_single_file_passage_is_walkable_but_a_blind_corner_is_not(self) -> None:
+        grid = np.ones((61, 61), bool)
+        grid[30, 30:44] = False
+        self.assertEqual(_path(grid, (), (1, 0), None)[0], (1, 0))
+        grid[30, 33] = True
+        self.assertEqual(_path(grid, (), (1, 0), None), (None, None))
+
+    def test_rock_behind_pin_blocks_a_gap_in_the_upper_wall(self) -> None:
+        a = beach()
+        a[74:77, 1179:1192] = (13, 27, 42)
+        self.assertEqual(plan_route(a, None, (0, -1), None).heading, (0, -1))
+        # Connect the rock to both side walls, leaving no passage around it.
+        a[48:90, 1162:1209] = (53, 54, 54)
+        route = plan_route(a, None, (0, -1), None)
+        self.assertEqual(route.heading, (0, 1))
+
     def test_pin_walls_and_backtracking_beat_northeast_bias(self) -> None:
         a = beach()
         m = plan_route(a, None, (0.7, -0.7), None)
@@ -68,6 +95,35 @@ class RiverbankMapTests(unittest.TestCase):
         new = plan_route(a, old, (0, 1), None)
         self.assertAlmostEqual(new.shift[1], 6, delta=0.6)
 
+    def test_detour_does_not_abandon_the_original_destination(self) -> None:
+        grid = np.zeros((61, 61), bool)
+        heading, goal = _path(grid, (), (0, 1), (1, 0), (20, 7))
+        self.assertGreater(goal[0], 10)
+        self.assertNotEqual(heading, (1, 0))
+        # If the forward route actually ends, still allow backing out.
+        grid[:, 32] = grid[28, :] = grid[32, :] = True
+        _, goal = _path(grid, (), (1, 0), None, (20, 7))
+        self.assertLess(goal[0], 0)
+
+    def test_lower_death_banner_needs_checkpoint_label_and_empty_life(self) -> None:
+        frame = beach()
+        for x in range(540, 740, 12):
+            frame[480:497, x:x+3] = (170, 20, 25)
+        self.assertFalse(scan_poe2_safety_fast(frame)[0])
+        for x in range(576, 737, 18):
+            frame[529:543, x:x+3] = (200, 178, 123)
+        self.assertEqual(scan_poe2_safety_fast(frame)[:2], (True, (0.512, 0.744)))
+        frame[600:690, 51:92] = (147, 5, 15)
+        self.assertFalse(scan_poe2_safety_fast(frame)[0])
+
+    def test_pause_menu_on_blue_beach(self) -> None:
+        frame = beach()
+        frame[140:446, 528:750] = (27, 18, 10)
+        self.assertFalse(scan_poe2_safety_fast(frame)[2])
+        for y in range(174, 430, 30):
+            frame[y:y+7, 532:736] = (98, 80, 34)
+        self.assertTrue(scan_poe2_safety_fast(frame)[2])
+
     def test_dark_blue_ground_is_not_an_inventory(self) -> None:
         rng = np.random.default_rng(8)
         ground = rng.integers(4, 35, (180, 320, 1), dtype=np.uint8) + np.uint8([0, 6, 16])
@@ -92,6 +148,19 @@ class StarterMonkTests(unittest.TestCase):
         out = brain.apply(np.zeros_like(beach()), _make_tel())
         self.assertTrue(out["control"]["pause_inputs"])
         self.assertFalse(any(out["control"]["buttons"].values()))
+
+    def test_proposals_need_nearby_motion_and_never_become_raw_threats(self) -> None:
+        weak = dict(class_id=1, cx=0.56, cy=0.46, score=0.20)
+        first = self.brain.prepare_scan(beach(), enemy_proposals=[weak, dict(weak, score=0.9)])
+        first_out, _ = self.brain.commit_scan_and_decide(first, _make_tel())
+        self.assertEqual(first_out["macro"]["state"], "EXPLORE")
+        self.clock.advance(0.15)
+        with mock.patch("live_poe2_encounter._motion", return_value=((0, 0), ((0.56, 0.46),))):
+            second = self.brain.prepare_scan(beach(), enemy_proposals=[weak])
+        out, _ = self.brain.commit_scan_and_decide(second, _make_tel())
+        self.assertEqual(out["macro"]["state"], "COMBAT")
+        self.assertTrue(out["control"]["buttons"]["primary_attack"])
+        self.assertNotIn(weak, out["cur_boxes"])
 
     def test_low_life_alone_heals_once_and_does_not_claim_combat(self) -> None:
         for hp, expected in ((0.54, True), (0.54, False), (0.54, False), (0.89, False), (0.62, True)):
@@ -206,10 +275,11 @@ class StarterMonkTests(unittest.TestCase):
         worker = mock.Mock()
         worker.snapshot.return_value = (dict(_make_tel(), captured_at=1.0), None, None, None, 0)
         kwargs = dict(hp_pct=0.52, mana_pct=0.92)
-        with mock.patch("live_poe2_loop.time.monotonic", return_value=1.08):
+        with mock.patch("live_poe2_loop.time.perf_counter", return_value=1.08):
             fresh, _ = _fresh_model(worker, Image.new("RGB", (8, 8)), kwargs, 1.07, True)
         self.assertEqual(fresh["hp_pct"], 0.52)
-        with mock.patch("live_poe2_loop.time.monotonic", return_value=1.18):
+        self.assertAlmostEqual(fresh["model_age_ms"], 80)
+        with mock.patch("live_poe2_loop.time.perf_counter", return_value=1.18):
             old, _ = _fresh_model(worker, None, kwargs, 1.17, True)
             self.assertFalse(old["recommendation_valid"])
             self.assertNotIn("control", old)

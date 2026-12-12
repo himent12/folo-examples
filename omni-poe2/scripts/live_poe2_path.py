@@ -90,10 +90,11 @@ def _distances(grid: np.ndarray) -> tuple[int, ...]:
     return tuple(result)
 
 
-def _path(grid: np.ndarray, trail: tuple[Vec, ...], heading: Vec, avoid: Vec | None) -> tuple[Vec | None, Vec | None]:
+def _path(grid: np.ndarray, trail: tuple[Vec, ...], heading: Vec, avoid: Vec | None,
+          destination: Vec | None = None) -> tuple[Vec | None, Vec | None]:
     """Dijkstra over connected floor cells with wall clearance and a penalty for returning to the trail."""
     near = _spread(grid)
-    costs = (1.0 + 2.8 * near + 0.6 * _spread(near)).tolist()
+    costs = (1.0 + 1.35 * near + 0.5 * _spread(near)).tolist()
     blocked = grid.tolist()
     start = (_C, _C)
     dist = {start: 0.0}
@@ -102,7 +103,18 @@ def _path(grid: np.ndarray, trail: tuple[Vec, ...], heading: Vec, avoid: Vec | N
     best, goal = -math.inf, None
     # Favor forward travel, but allow every direction around a wall, including a reversal.
     hx, hy = heading
-    ax, ay = avoid or (0.0, 0.0)
+    # A collision rules out the next few steps, not every destination on that
+    # side of the map. Let the path turn back toward its goal after sidestepping.
+    if avoid:
+        for dx, dy in _DIRS:
+            if (dx * avoid[0] + dy * avoid[1]) / math.hypot(dx, dy) > 0.90:
+                for n in range(1, 4):
+                    costs[_C + n * dy][_C + n * dx] += 5
+    if destination and math.hypot(*destination) >= 7:
+        length = math.hypot(*destination)
+        gx, gy = destination[0] / length, destination[1] / length
+    else:
+        gx = gy = 0.0
     while queue:
         cost, x, y = heapq.heappop(queue)
         if cost > dist[(x, y)]:
@@ -111,8 +123,8 @@ def _path(grid: np.ndarray, trail: tuple[Vec, ...], heading: Vec, avoid: Vec | N
         radius = math.hypot(vx, vy)
         if radius >= 5 and not near[y, x]:
             progress = (vx * hx + vy * hy) / radius
-            back = max(0.0, (vx * ax + vy * ay) / radius)
-            score = min(radius, 26) + 5 * progress - 18 * back - 0.35 * (cost - radius)
+            continuity = (vx * gx + vy * gy) / radius
+            score = min(radius, 26) + 5 * progress + 7 * continuity - 0.35 * (cost - radius)
             if score > best:
                 revisit = max((max(0, 11 - math.hypot(vx - tx / 3, vy - ty / 3)) for tx, ty in trail), default=0)
                 score -= 2.2 * revisit
@@ -130,7 +142,20 @@ def _path(grid: np.ndarray, trail: tuple[Vec, ...], heading: Vec, avoid: Vec | N
                 dist[(nx, ny)] = candidate
                 heapq.heappush(queue, (candidate, nx, ny))
     if goal is None:
-        return None, None
+        # A passage can have clear line of sight but no full-width landing
+        # cell. Take a short step along its axis and rescan from there.
+        clearance = _distances(grid)
+        options = []
+        for (dx, dy), free in zip(_DIRS, clearance):
+            if free < 4 or (avoid and dx * avoid[0] + dy * avoid[1] > 0.9 * math.hypot(dx, dy)):
+                continue
+            length = math.hypot(dx, dy)
+            score = min(12, free) + 2 * (dx * hx + dy * hy) / length
+            options.append((score, (dx / length, dy / length), (dx * (free - 1), dy * (free - 1))))
+        if not options:
+            return None, None
+        _, direction, end = max(options)
+        return direction, end
     route = [goal]
     while route[-1] != start:
         route.append(parent[route[-1]])
@@ -162,15 +187,28 @@ def plan_route(rgb: np.ndarray, previous: MapRoute | None, heading: Vec, avoid: 
     if not 75 <= int(walls.sum()) <= 3300:
         return None
     grid = walls.reshape(_SIZE, 3, _SIZE, 3).any(axis=(1, 3))
+    # On the textured map the pin can hide a section of the thin blue wall.
+    # The neutral grey rock fill continues behind it. Require a patch of several
+    # adjacent rock cells so isolated highlights on dark floor stay passable.
+    if not inset:
+        rock = (r >= 22) & (r < 155) & (abs(b - r) <= 8) & (abs(g - r) <= 8)
+        dense = rock.reshape(_SIZE, 3, _SIZE, 3).sum(axis=(1, 3)) >= 5
+        padded = np.pad(dense.astype(np.uint8), 1)
+        neighbors = sum(padded[y:y + _SIZE, x:x + _SIZE] for y in range(3) for x in range(3))
+        # Patch continuous rock only. Sparse texture between two parallel
+        # edges must not seal the last cell of a single-file passage.
+        grid |= neighbors >= 7
     grid[_C, _C] = False
-    shift = None
+    shift = destination = None
     trail: tuple[Vec, ...] = ()
     if previous is not None:
         (dx, dy), confidence = phase_correlate_numpy(previous.walls, walls)
         if confidence > 0.08 and math.hypot(dx, dy) < 38:
             shift = -dx, -dy
+            if previous.goal:
+                destination = previous.goal[0] + dx / 3, previous.goal[1] + dy / 3
             trail = tuple((x + dx, y + dy) for x, y in previous.trail if math.hypot(x + dx, y + dy) < 108)
             if not trail or math.hypot(*trail[-1]) > 6:
                 trail = (*trail[-31:], (0.0, 0.0))
-    direction, goal = _path(grid, trail, heading, avoid)
+    direction, goal = _path(grid, trail, heading, avoid, destination)
     return MapRoute(direction, goal, walls, trail, shift, _distances(grid))

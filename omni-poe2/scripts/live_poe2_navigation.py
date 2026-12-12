@@ -233,7 +233,12 @@ class RouteNavigator:
         self._progress_start = None
         if self._stall_start is None:
             self._stall_start = now
-        if not loop and now - self._stall_start < 1.40:
+        # A registered pin plus several stationary map readings is stronger
+        # evidence than a single weak optical-flow estimate on a rainy beach.
+        stationary = (route is not None and len(self._history) >= 5
+                      and now - self._last_motion <= 0.35
+                      and all(math.hypot(*v) < 0.65 for _, v in list(self._history)[-5:]))
+        if not loop and now - self._stall_start < (0.80 if stationary else 1.40):
             return None
 
         self._history.clear()

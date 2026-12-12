@@ -561,14 +561,18 @@ class HudRenderer:
         det_ms = finite_float((tel or {}).get("detect_ms"))
         hz_val = max(0.0, finite_float(live_hz))
         spd = f"DET {det_ms:.1f}ms \u00b7 {hz_val:.1f} Hz"
+        if (tel or {}).get("screen_only"):
+            spd = f"SCREEN ONLY · {hz_val:.1f} Hz"
+        elif "model_age_ms" in (tel or {}):
+            spd = f"MODEL {finite_float(tel['model_age_ms']):.0f}ms old · {hz_val:.1f} Hz"
         xr = HUD_W - 14 - (text_w(d, spd, F_MONO) + 14)
         _pill(d, xr, 12, spd, RAISED, LINE_STRONG, FG, font=F_MONO, h=22)
 
         eff_mode = str((tel or {}).get("mode") or mode_ui or ("fast_actor" if fast_actor_ui else "mpc")).lower()
         if eff_mode == "reflex":
-            mode_lbl, m_bg, m_bd, m_fg = "REFLEX \u00b7 60Hz+", (14, 32, 46), CYAN, CYAN
+            mode_lbl, m_bg, m_bd, m_fg = "REFLEX", (14, 32, 46), CYAN, CYAN
         elif eff_mode == "hybrid":
-            mode_lbl, m_bg, m_bd, m_fg = "HYBRID \u00b7 60Hz+", (30, 22, 50), VIOLET, VIOLET
+            mode_lbl, m_bg, m_bd, m_fg = "HYBRID", (30, 22, 50), VIOLET, VIOLET
         elif eff_mode == "fast_actor" or fast_actor_ui:
             mode_lbl, m_bg, m_bd, m_fg = "FAST-ACTOR", (42, 28, 12), AMBER, AMBER
         else:
@@ -745,10 +749,11 @@ class HudRenderer:
 
         # Right pane: structured tactical readout
         tx = split_x + 16
-        _draw_text(d, (tx, CONS_Y + 10), "TACTICAL ASSESSMENT", fill=MUTED, font=F_HEAD)
+        title = "RAW POLICY" if (tel or {}).get("macro") else "TACTICAL ASSESSMENT"
+        _draw_text(d, (tx, CONS_Y + 10), title, fill=MUTED, font=F_HEAD)
         if tel is not None:
             rec_valid = bool(tel.get("recommendation_valid", True))
-            chosen_name = str(tel.get("chosen_action_name") or "Hold/Attack")
+            chosen_name = "Screen only" if tel.get("screen_only") else str(tel.get("chosen_action_name") or "Hold/Attack")
             chosen_id = int(finite_float(tel.get("chosen_action_id"), 0.0))
             margin_s = ""
             if rec_valid and branches:

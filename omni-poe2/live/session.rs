@@ -14,7 +14,7 @@ use folo_omni::{
     OmniReflexRunner, TemporalDetectEngine,
 };
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
-use folo_vision::nms::NmsConfig;
+use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::codec::{neg_one_tensor_to_image_checked, tensor_all_finite};
 use folo_world::{OdeSolver, SampleConfig, WorldActionConfig, WorldValueHead};
 use image::{ImageBuffer, Rgb, imageops::FilterType};
@@ -35,6 +35,17 @@ use super::scoring::{
     score_heuristic_fallback, score_mpc_branches,
 };
 
+const DETECTION_CONF: f32 = 0.25;
+
+// Partition before any risk, action, cursor, or HUD computation. NMS returns
+// descending scores, so proposals cannot displace stronger boxes in the top 24.
+pub(super) fn split_proposals(dets: &mut Vec<Detection>, w: f32, h: f32) -> Vec<LiveBoxOut> {
+    let first = dets.partition_point(|d| d.score > DETECTION_CONF);
+    let proposals = dets_to_live_boxes(&dets[first..], w, h);
+    dets.truncate(first);
+    proposals
+}
+
 /// Runtime options passed to [`LiveSession::new`].
 #[derive(Clone, Debug)]
 pub struct LiveSessionOptions {
@@ -42,6 +53,8 @@ pub struct LiveSessionOptions {
     pub precision: String,
     pub default_mode: LiveMode,
     pub reflex_stride: usize,
+    /// Extract weak enemy boxes for screen confirmation without changing threat scores.
+    pub enemy_proposals: bool,
     pub default_horizon: usize,
     pub default_sample_steps: usize,
     pub default_fast_actor_only: bool,
@@ -55,6 +68,7 @@ impl Default for LiveSessionOptions {
             precision: "F32".into(),
             default_mode: LiveMode::Mpc,
             reflex_stride: 0,
+            enemy_proposals: false,
             default_horizon: 2,
             default_sample_steps: 2,
             default_fast_actor_only: false,
@@ -179,7 +193,13 @@ impl LiveSession {
         let rl_mode = rl_mode_label(ac_opt.as_ref(), vh_opt.as_ref());
         let prior_mode_str = prior_mode_label(opts.prior_mode);
 
-        let nms_det = NmsConfig { conf: 0.25, iou: 0.50, max_det: 24, ..NmsConfig::default() };
+        let nms_det = NmsConfig {
+            conf: DETECTION_CONF,
+            per_class_conf: opts.enemy_proposals.then(|| [(1, 0.14)].into()),
+            iou: 0.50,
+            max_det: 24,
+            ..NmsConfig::default()
+        };
         let nms_fut = NmsConfig { conf: 0.22, iou: 0.50, max_det: 20, ..NmsConfig::default() };
 
         let mut td = TemporalDetectEngine::with_sample_config(
@@ -617,6 +637,7 @@ impl LiveSession {
         let was_initialized = self.td_initialized;
         let eff_mode = self.resolve_tick_mode(params);
 
+        let enemy_proposals;
         let use_single_plan_reflex = match eff_mode {
             LiveMode::Reflex => true,
             LiveMode::FastActor => self.ac_opt.is_some() || self.vh_opt.is_none(),
@@ -652,7 +673,7 @@ impl LiveSession {
                 }
                 return Err(e);
             }
-            let reflex_out = match self.reflex.step(self.td.model(), self.ac_opt.as_ref(), &frame) {
+            let mut reflex_out = match self.reflex.step(self.td.model(), self.ac_opt.as_ref(), &frame) {
                 Ok(out) => out,
                 Err(e) => {
                     if !was_initialized {
@@ -662,6 +683,7 @@ impl LiveSession {
                 }
             };
             let det_ms = r_start.elapsed().as_secs_f64() * 1000.0;
+            enemy_proposals = split_proposals(&mut reflex_out.detections, wf, hf);
             let cur_boxes = dets_to_live_boxes(&reflex_out.detections, wf, hf);
             let cur_risk = dets_threat_risk(&reflex_out.detections, wf, hf, hp_pct);
 
@@ -711,7 +733,7 @@ impl LiveSession {
         } else {
             let want_anticipated = eff_mode == LiveMode::Hybrid;
             let td_start = Instant::now();
-            let td_out = if eff_mode == LiveMode::Hybrid {
+            let mut td_out = if eff_mode == LiveMode::Hybrid {
                 self.td.set_emit_anticipated(true);
                 if !self.td_bootstrapped {
                     let seed = self.reset_epoch.wrapping_mul(1009).wrapping_add(7);
@@ -751,6 +773,7 @@ impl LiveSession {
                 }
             };
             let det_ms = td_start.elapsed().as_secs_f64() * 1000.0;
+            enemy_proposals = split_proposals(&mut td_out.detections, wf, hf);
             let cur_boxes = dets_to_live_boxes(&td_out.detections, wf, hf);
             let cur_risk = dets_threat_risk(&td_out.detections, wf, hf, hp_pct);
 
@@ -848,6 +871,7 @@ impl LiveSession {
             observed_flow_speed: finite_f32(obs_flow),
             used_prior,
             cur_boxes,
+            enemy_proposals,
             fut_boxes,
             chosen_action_id: chosen.action_id,
             chosen_action_name: chosen.action_name.clone(),

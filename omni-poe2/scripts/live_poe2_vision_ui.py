@@ -95,9 +95,7 @@ def _downsample_rgb(raw_rgb: np.ndarray, target_w: int = 320, target_h: int = 18
 def detect_death_screen(rgb: np.ndarray) -> tuple[bool, tuple[float, float]]:
     """Detect PoE2's dark desaturated death overlay + crimson banner & Resurrect button.
 
-    Designed conservatively to avoid false positives in dark boss arenas: requires BOTH
-    widespread low-saturation dim surroundings AND a bright crimson centered death banner
-    band above the central Resurrect button region (`y in [0.32..0.46]`, `x in [0.32..0.68]`).
+    Check two layouts separately so a detected banner always selects its own button.
     """
     arr = _ensure_rgb(rgb)
     if arr is None:
@@ -108,7 +106,23 @@ def detect_death_screen(rgb: np.ndarray) -> tuple[bool, tuple[float, float]]:
     f = arr.astype(np.float32) / 255.0
     r, g, b = f[:, :, 0], f[:, :, 1], f[:, :, 2]
 
-    # Banner region: PoE2 renders bold red/crimson "YOU HAVE DIED" across center-upper third.
+    # The Riverbank layout shows thin red lettering near 68% of the screen,
+    # with a separate gold checkpoint label and empty left orb. Requiring all
+    # three avoids treating red spell effects or an empty flask as a button.
+    def patch(left: float, top: float, right: float, bottom: float) -> np.ndarray:
+        return f[round(top*h):round(bottom*h), round(left*w):round(right*w)].transpose(2, 0, 1)
+
+    tr, tg, tb = patch(0.416, 0.66, 0.584, 0.702)
+    letters = (tr > 0.38) & (tr - tg > 0.23) & (tr - tb > 0.20)
+    if 0.04 <= letters.mean() <= 0.35 and letters.any(axis=0).mean() >= 0.28:
+        qr, qg, qb = patch(0.445, 0.732, 0.58, 0.757)
+        gold = (qr > 0.49) & (qg > 0.40) & (qr - qb > 0.05)
+        life, _, blue = patch(0.044, 0.865, 0.068, 0.94)
+        if (0.025 <= gold.mean() <= 0.42 and gold.any(axis=0).mean() >= 0.14
+                and tr.mean() < 0.30 and (life - blue > 0.12).mean() < 0.08):
+            return True, (0.512, 0.744)
+
+    # Alternate layout with the death banner across the center-upper third.
     by0, by1 = int(h * 0.30), int(h * 0.48)
     bx0, bx1 = int(w * 0.30), int(w * 0.70)
     br, bg, bb = r[by0:by1, bx0:bx1], g[by0:by1, bx0:bx1], b[by0:by1, bx0:bx1]
@@ -152,6 +166,15 @@ def detect_menu_or_dialog(rgb: np.ndarray) -> tuple[bool, bool]:
     menu_open = (panel_dark >= 0.82 and r_std <= 0.055 and (cool < 0.72 or r_std < 0.018))
     menu_open |= warm_header > 0.035 and cool < 0.60 and r_std > 0.055 and float((r_lum < 0.11).mean()) > 0.20
 
+    # A centered stack of dark buttons separated by repeated horizontal gold rules
+    # is the pause menu. The blue scenery to either side remains visible.
+    pane = f[int(0.23*h):int(0.60*h), int(0.427*w):int(0.57*w)]
+    red, green, blue = pane.transpose(2, 0, 1)
+    gold_rows = ((red - blue > 16/255) & (red > 47/255) & (green - blue > 6/255)).mean(axis=1)
+    bands = gold_rows > 0.74
+    menu_open |= (float((red > blue).mean()) > 0.82 and float(red.mean()) < 0.40
+                  and np.count_nonzero(bands[1:] & ~bands[:-1]) >= 4)
+
     # NPC dialog box: wide dark framed parchment/slate strip in lower-center above skill bar.
     dp = f[int(h * 0.62):int(h * 0.82), int(w * 0.24):int(w * 0.76)]
     d_lum = dp.mean(axis=2)
@@ -160,7 +183,7 @@ def detect_menu_or_dialog(rgb: np.ndarray) -> tuple[bool, bool]:
     # Crisp bright text pixels inside dialog strip.
     dialog_txt = float(((d_lum >= 0.55) & (d_sat <= 0.22)).mean())
     dialog_open = (not menu_open) and dialog_dark >= 0.72 and (0.015 <= dialog_txt <= 0.22)
-    return menu_open, dialog_open
+    return bool(menu_open), bool(dialog_open)
 
 
 def analyze_minimap(
