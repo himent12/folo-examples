@@ -1,0 +1,168 @@
+# Riverbank field guide
+
+The starter Monk profile reads a 16:9 screen. It combines FOLO detections and action
+scores with the current corner map, enemy outlines, life bars, flask level and quest HUD.
+You can inspect its decisions on a recording before using a game window. The examples
+below run from the repository root.
+
+## Replay a clip
+
+Build the matching engine and put your detector (`omni_poe2.folo`) and spatial policy
+(`omni_actor_critic_poe2.folo`) in `work-omni-poe2/out`. The optional encounter critics
+are trained separately. This repository contains no private gameplay or checkpoints.
+
+```sh
+cargo build --release --bin omni-poe2
+python omni-poe2/scripts/live_poe2_hud.py \
+  --exe target/release/omni-poe2 --work-dir work-omni-poe2 --out-subdir out \
+  --video riverbank.mp4 --headless-out decisions.mp4 --policy-audit \
+  --campaign-step a1_riverbank --build ice_strike_monk --move-style wasd \
+  --mode hybrid --enemy-proposals
+```
+
+On Windows use the path to `omni-poe2.exe`. Replay never sends desktop input. The audit
+counts unique model recommendations before the campaign layer applies movement and
+survival rules. Use the overlay to inspect the final decision. An offline replay cannot
+tell you how a monster would have reacted to a different move.
+
+For a live **read-only** HUD replace the three video and audit options with
+`--window "Path of Exile 2"`. On Windows, `--native-window` uses the selected window
+with Windows Graphics Capture. Keep the corner map visible, use the standard HUD in
+Windowed Fullscreen and enable enemy mini life bars. The tests use a 60 FPS foreground
+cap. The HUD leaves game settings alone.
+
+Desktop control is a separate opt-in (`--enable-control`) for an authorized environment.
+Check the rules of the game or service first. Control starts disarmed. **F8** toggles it,
+**F9** and **Esc** release it. The game can also bind F8 to a screenshot. Keep the game
+in the foreground and supervise the run. Releasing controls does not pause the game.
+The expected bindings are WASD, basic attack on the left mouse button and life flask
+on **1**. The optional Falling Thunder action expects that skill on the right mouse
+button and checks its icon. The controller does not spend passive points.
+
+## What to look for
+
+| HUD state | Controller behavior |
+| --- | --- |
+| `EXPLORE` | Tracks the pin and map scroll, then searches connected floor toward a cyan frontier. Bright blue checkpoint icons are excluded. |
+| `COMBAT` | Approaches a likely enemy and checks aim before attacking. A weak proposal needs additional evidence. A bar or outline can immediately restore a target previously judged stationary. |
+| `EVADE` | Looks for open space across a quill volley or Miller windup. A crowd roll needs a learned vote and distinct close enemies. |
+| `LOW LIFE` | Pauses inputs when the flask appears depleted and no useful escape is visible. Check the HUD before resuming. |
+| `MAP WAIT` | Stops route movement when a map fix is missing or the recorded trail ends. Check the corner map and route. |
+| `INTERACT` | Waits for an eligible label and safe approach. The encampment nameplate becomes relevant after the boss bar disappears. |
+| `TRANSITION`, `TOWN` | Suspends inputs during loading and area confirmation, then in town. A vanished boss bar alone cannot complete the step. |
+
+The combat tracker compares potential targets with nearby terrain after camera
+alignment. This helps reject a corpse even when the detector is confident. A still
+unhighlighted enemy can be missed. Flash effects, a customized HUD, occlusion, or a
+dark overlay can also cause missed cues. The Miller's crimson warning is useful for
+heavy attacks. Ordinary swings can arrive without it. A visible dry bottle only says
+that there is no usable dose. It does not reveal the exact remaining charge count.
+
+## Return along a route
+
+Record a continuous walk showing the corner map. Trim out loading, menus and cuts.
+The builder samples about ten maps per second and rejects discontinuities.
+
+```sh
+python omni-poe2/scripts/build_poe2_trail.py walk.mp4 coast.npz --start 1 --end 12
+```
+
+Pass `--follow-trail coast.npz` with the Riverbank step, Monk build and WASD options
+above. Add `--reverse-trail` to walk in reverse. The archive stores map positions and
+wall masks. The controller localizes against current map geometry, so a new instance
+may require a new recording. Combat and immediate survival take priority over travel.
+Guided travel skips world-label interactions. End the guided session before asking
+the controller to approach a chest or the encampment gate.
+
+## Train and use the encounter policy
+
+The optional CPU policy learns a score for each of the eight PoE2 actions. Its inputs
+come from boxes already decoded by the engine. It can change how the base policy
+ranks actions, but the controller still checks the current screen. The base model can
+run independently with `--encounter-q 0` (the default).
+
+Provide one JSON object per line in `scenes.jsonl`. The following rows illustrate the
+schema. They are too few for a useful model.
+
+```jsonl
+{"clip":"beach-a","split":"train","size":[512,288],"detections":[{"class":1,"score":0.87,"x1":226,"y1":104,"x2":250,"y2":155}],"values":[1.2,0,0,0.25,0,-0.4,0,0],"weight":1}
+{"clip":"beach-b","split":"val","size":[512,288],"detections":[],"values":[0,0.2,0,0,0.8,-0.4,0,0]}
+```
+
+- Use separate recordings for training, validation and final testing. All variants of
+  one recording belong to the same split. The loader rejects a clip shared between
+  training and validation. Reserve final test clips outside this file.
+- Supply post-NMS predictions in model pixels before clipping and the corresponding
+  `[width,height]`. Keep weak class-1 detections above 0.14. The trainer sorts by
+  score, then uses the same 24-box limit, deduplication and [14 features](live/encounter.rs)
+  as live inference. A simulator can supply `features` directly in place of `size`
+  and `detections`.
+- Give the teacher's return for **every** action in this order — hold/attack, north,
+  south, west, east, dodge, skill, flask. Use consistent reward units with the base
+  policy. A logged action cannot supply its own counterfactual outcomes. Keep ground
+  truth on the teacher side. The optional nonnegative training weight defaults to 1.
+
+```sh
+cargo run --release --bin omni-poe2 -- train-encounter \
+  --scenes scenes.jsonl --work-dir work-omni-poe2 --out-subdir out --member 1 --steps 150
+```
+
+This fits a small full-batch CPU model. It estimates means and scales on training rows
+only, uses two distributional Q critics and a soft teacher for the actor, and folds
+normalization into a separate F32 export. Validation measures the mean loss in teacher
+return from choosing the model's action, counts best-action matches, and compares
+actor probabilities and Q scores before and after export. The run rejects nonfinite
+results and absolute export differences above `0.001`. It uses the final step without
+early stopping.
+
+The resulting `out/encounter_q/1.folo` is loaded with `--encounter-q 1`. Train members
+2 and 3 with the corresponding `--member` flags to average three independent
+initializations (`--encounter-q 3`). The default seeds are 295, 519 and 853. An
+existing member is protected against accidental replacement. Use a new output
+directory for another experiment. Encounter scoring requires an actor-critic and a
+reflex, hybrid or fast session. There is no online training during play.
+
+## Compare starter Monk equipment
+
+For the quarterstaff route, set `--build ice_strike_monk --level 2` to match a level-two Monk.
+The starter profile covers levels 1–19. The controller expects Quarterstaff Strike on the left
+mouse button and Falling Thunder on the right once it is socketed. The advisor can suggest a
+direction on the tree. It never spends points, equips items, trades or changes key bindings.
+
+Copy a weapon tooltip in the game and save the text in a file. Compare it with a second
+tooltip from your equipped weapon, or omit `--equipped` to use the plain level-appropriate base.
+This command works offline without a game window, weights directory or GPU.
+
+```sh
+python omni-poe2/scripts/live_poe2_hud.py --build ice_strike_monk --level 4 \
+  --score-item drop.txt --equipped current.txt
+python omni-poe2/scripts/fit_poe2_starter.py
+```
+
+The second command reproduces the six quarterstaff weights in `poe2_builds.json`.
+The model learns from 6,144 simulated pairs on Wrapped and Long bases. It predicts which of two
+weapons clears the same set of enemies faster with basic attacks and an optional uncharged slam.
+The simulator varies resistances, enemy health, attack windows and passive bonuses. The modifier
+distributions and recovery costs are assumptions. The comparison uses the displayed DPS and speed
+so a local attack speed modifier is counted once. Scores between 40 and 60 are close calls.
+A level warning takes precedence. Check attributes, sockets and unique effects manually.
+
+On 1,536 fresh pairs using the held-out Gothic base, the scorer agreed with the simulator
+1,505 times. Ranking by total DPS alone agreed 1,486 times. This measures how well the small
+model reproduces the simulator. There is no evidence yet for a corresponding win rate in game.
+Armour and passive suggestions remain curated. In particular, check for life, resistance and
+movement modifiers on early drops, and consider Attack Damage toward Flow Like Water for this route.
+
+The 1.0 references are [quarterstaff bases](https://pathofmuffins.com/items/class/warstaff),
+[Quarterstaff Strike](https://poe2db.tw/us/Quarterstaff_Strike),
+[Falling Thunder](https://poe2db.tw/us/Falling_Thunder),
+[Flow Like Water](https://pathofmuffins.com/passives/shadow_monk_notable1) and
+[Tempest Bell](https://pathofmuffins.com/gems/tempest-bell). The equipment priorities draw on the
+[Monk levelling guide](https://mobalytics.gg/poe-2/builds/monk-leveling-asmodeus).
+
+## Check the controller locally
+
+```sh
+cargo test --bin omni-poe2
+python -B -m unittest discover -s omni-poe2/scripts -p 'test_live*.py'
+```

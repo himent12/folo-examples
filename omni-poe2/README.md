@@ -470,6 +470,9 @@ Pass `--campaign` (or `--act <1..6>` / `--campaign-step <id>`) to add campaign d
 
 #### The Riverbank with a starter Monk
 
+The [Riverbank field guide](RIVERBANK.md) covers video replay, return routes, the encounter
+policy and its offline training command, and the HUD states for the Miller and town transition.
+
 Use `--campaign-step a1_riverbank --build ice_strike_monk --level 1 --move-style wasd`.
 Keep the corner map visible and bind the basic attack to the left mouse button and life flask to **1**.
 Enemy mini life bars provide an additional cue. Control starts disarmed. **F8** arms or disarms,
@@ -544,11 +547,12 @@ python omni-poe2/scripts/live_poe2_hud.py \
 
 ### Curated PoE2 SSF Builds & Weapon/Gear Scorer (`poe2_builds.json` + `live_poe2_build.py`)
 
-Includes six current-meta PoE2 SSF / endgame build profiles (`ed_contagion_lich`, `shield_wall_smith`,
-`stormblast_tactician`, `lightning_arrow_deadeye`, `ice_strike_monk`, `minion_infernalist`), each with preferred
-weapons, weapon/armor stat weights, ordered level 1–100 passive-tree checkpoints, and 60 Hz keybind/movement defaults.
-Hover any item in Path of Exile 2, press `Ctrl+C`, and press **`[C]`** in the HUD (or pass `--score-item <file>`) to
-rate the item `0–100` (`S` UPGRADE → `D` VENDOR) with pDPS/eDPS, `+Skill Levels`, resists, and missing priority mods.
+The six profiles cover a Lich, Smith, Tactician, Deadeye, Monk and Infernalist. Use `--list-builds`
+for the profile IDs and the passive recommendation at your chosen level. To rate an item, copy its
+tooltip with `Ctrl+C` in the game and press **C** in the HUD, or pass `--score-item <file>`.
+For levels 1–19 the [starter Monk comparison](RIVERBANK.md#compare-starter-monk-equipment) uses a
+small learned quarterstaff scorer. Supply `--equipped <file>` to compare two actual weapons. The other
+profiles use curated stat weights. Treat the results as suggestions and check your own gear and tree.
 
 ### Capture options & interactive HUD hotkeys
 
