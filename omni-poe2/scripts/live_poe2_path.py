@@ -172,6 +172,24 @@ def _path(grid: np.ndarray, trail: tuple[Vec, ...], heading: Vec, avoid: Vec | N
     return (dx / norm, dy / norm), (goal[0] - _C, goal[1] - _C)
 
 
+def _frontier(r: np.ndarray, g: np.ndarray, b: np.ndarray) -> Vec | None:
+    """Locate a coherent cyan arc between mapped floor and the unexplored area."""
+    y, x = np.nonzero((b - r > 35) & (g - r > 18) & (b - g > 7) & (b > 85) & (b < 185))
+    if not 24 <= x.size <= 800:
+        return None
+    x, y = x - _CENTER, y - _CENTER
+    radius = np.hypot(x, y)
+    in_view = (radius >= 28) & (radius < 90)
+    x, y, radius = x[in_view], y[in_view], radius[in_view]
+    if x.size < 24 or max(np.ptp(x), np.ptp(y)) < 14:
+        return None
+    # Ignore scattered glints and competing openings on opposite sides.
+    dx, dy = float(np.mean(x / radius)), float(np.mean(y / radius))
+    if math.hypot(dx, dy) < 0.60 or float(np.std(radius)) > 12:
+        return None
+    return 26 * dx, 26 * dy
+
+
 def plan_route(rgb: np.ndarray, previous: MapRoute | None, heading: Vec, avoid: Vec | None) -> MapRoute | None:
     """Plan from the orange pin, ignoring the quest tracker, uncovered scenery and the pin itself."""
     crop = _crop(rgb)
@@ -210,5 +228,9 @@ def plan_route(rgb: np.ndarray, previous: MapRoute | None, heading: Vec, avoid: 
             trail = tuple((x + dx, y + dy) for x, y in previous.trail if math.hypot(x + dx, y + dy) < 108)
             if not trail or math.hypot(*trail[-1]) > 6:
                 trail = (*trail[-31:], (0.0, 0.0))
+    # The map remembers the previous trip after the HUD is disarmed or a
+    # checkpoint reloads. Prefer its unexplored edge to a stale initial bias.
+    if not inset:
+        destination = _frontier(r, g, b) or destination
     direction, goal = _path(grid, trail, heading, avoid, destination)
     return MapRoute(direction, goal, walls, trail, shift, _distances(grid))

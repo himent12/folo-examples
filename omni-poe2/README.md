@@ -487,6 +487,7 @@ and **F9** or **Esc** releases controls. Keep the game in the foreground.
 - **Exploration** in `live_poe2_path.py` locates the orange player pin, traces nearby walls and searches
   connected floor in all eight directions. The planner carries its destination across map scrolls,
   uses rock texture to close gaps hidden by the pin and checks single-file openings before stopping.
+  A distinct cyan arc biases connected paths toward the unexplored edge, even after rearming.
   It penalizes recent ground and checks diagonal corners.
   A missing pin or unusable path shows `MAP WAIT` and releases movement. The map gives a local route.
   Reaching a quest or finishing the zone still depends on exploration.

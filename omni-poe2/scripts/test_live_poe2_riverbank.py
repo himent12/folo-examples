@@ -66,6 +66,16 @@ class RiverbankMapTests(unittest.TestCase):
         route = plan_route(a, None, (0, -1), None)
         self.assertEqual(route.heading, (0, 1))
 
+    def test_rearming_prefers_the_unexplored_edge_to_a_known_corridor(self) -> None:
+        a = beach()
+        a[74:76, 1166:1205] = (13, 27, 42)
+        a[:75, 1164:1166] = a[:75, 1205:1207] = (90, 91, 111)
+        self.assertEqual(plan_route(a, None, (0, -1), None).heading, (0, -1))
+        a[132:135, 1167:1204] = (27, 100, 144)
+        self.assertEqual(plan_route(a, None, (0, -1), None).heading, (0, 1))
+        a[54:57, 1167:1204] = (27, 100, 144)
+        self.assertEqual(plan_route(a, None, (0, -1), None).heading, (0, -1))
+
     def test_pin_walls_and_backtracking_beat_northeast_bias(self) -> None:
         a = beach()
         m = plan_route(a, None, (0.7, -0.7), None)
