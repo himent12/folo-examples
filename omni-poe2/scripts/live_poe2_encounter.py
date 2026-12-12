@@ -755,16 +755,11 @@ def observe(
     def near_kill(xy: Vec) -> bool:
         return not boss_active and (recovering or history.grave_age(xy, aspect, 0.18) < 6.0)
 
+    candidates = [t for t in candidates if _distance(t.xy, hero, aspect) <= 0.52]
     if history.kills:
         for candidate in candidates:
             xy = candidate.xy
-            if (
-                candidate.source == "FOLO"
-                and _distance(xy, hero, aspect) <= 0.19
-                and near_kill(xy)
-                and not rejected_here(xy)
-                and is_rigid(xy)
-            ):
+            if candidate.source == "FOLO" and near_kill(xy) and not rejected_here(xy) and is_rigid(xy):
                 rejected_boxes.append(xy)
                 history = history.inspected(xy)
 
@@ -786,7 +781,6 @@ def observe(
         bonus = 0.13 if boss and target.source in ("health bar", "target outline") else 0.0
         return distance - 0.34 * target.score - (0.155 if locked else 0) - (0.055 if wounded else 0) - bonus
 
-    candidates = [t for t in candidates if _distance(t.xy, hero, aspect) <= 0.52]
     confirmed = [t for t in candidates if t.source not in ("approaching motion", "FOLO proposal")]
     target = min(confirmed or candidates, key=priority, default=None)
     seen = now

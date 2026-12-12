@@ -256,18 +256,22 @@ class RigidityTests(unittest.TestCase):
 
         frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 2, 0), 2, 1)
         rgb = np.repeat(frame[:, :, None], 3, axis=2)
-        box = {"class_id": 1, "cx": 0.595, "cy": 0.45, "score": 0.96}
-        prior = observe(rgb, [], 0, None)
+        prior = observe(rgb, [], 0.0, None)
         prior = observe(rgb, [], 0.26, prior)
-        history = replace(prior.history, kills=(((0.67, 0.45), -3.0),))
         bar = Target((0.55, 0.40), "health bar", 0.92)
-        old = Target((0.595, 0.45), "FOLO", 0.93)
-        for target in (None, old):
-            with patch("live_poe2_encounter._red_targets", return_value=([bar], None)):
-                e = observe(rgb, [box], 0.52, replace(prior, history=history, target=target))
-                self.assertEqual(e.target, bar)
-                self.assertEqual(e.pack, (bar,))
-                self.assertFalse(pack_in_cone(bar, e.pack, (0.5, 0.45), self.aspect))
+        # Melee edge, Falling Thunder cone, and a distant pursuit target.
+        for cx in (0.595, 0.618, 0.752):
+            grave = (cx + 0.075, 0.45)
+            history = replace(prior.history, kills=((grave, -3.0),))
+            box = {"class_id": 1, "cx": cx, "cy": 0.45, "score": 0.96}
+            old = Target((cx, 0.45), "FOLO", 0.93)
+            for target in (None, old):
+                with self.subTest(cx=cx, locked=target is not None):
+                    with patch("live_poe2_encounter._red_targets", return_value=([bar], None)):
+                        e = observe(rgb, [box], 0.52, replace(prior, history=history, target=target))
+                    self.assertEqual(e.target, bar)
+                    self.assertEqual(e.pack, (bar,))
+                    self.assertFalse(pack_in_cone(bar, e.pack, (0.5, 0.45), self.aspect))
 
     def test_miller_can_cross_an_earlier_kill(self):
         from live_poe2_encounter import observe
