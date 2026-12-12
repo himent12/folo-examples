@@ -356,7 +356,10 @@ class FastControlLoop:
                             if model_context is not None or do_reset:
                                 self._async.request_reset()
                             model_context = context
-                        active = self._macro.enabled and self._macro.current_step.id == "a1_riverbank"
+                        active = self._macro.enabled and self._macro.current_step.id in (
+                            "a1_riverbank",
+                            "a1_town",
+                        )
                         infer_kw["frame_rgb"] = fr_rgb
                         tel, imag = _fresh_model(self._async, fr, infer_kw, captured_at, active)
                     else:

@@ -240,6 +240,37 @@ class TestCursorMovement(unittest.TestCase):
         self.controller.set_armed(True)
         self.tel = CampaignMacroBrain(clock=self.clock).decide(_make_tel())
 
+    def test_screen_only_pauses_do_not_reset_the_model_during_town_confirmation(self):
+        brain = CampaignMacroBrain(
+            step_id="a1_riverbank",
+            enable_ocr=True,
+            starter_monk=True,
+            clock=self.clock,
+        )
+        loading = QuestScan(valid=True, stop_cue="loading")
+        town = QuestScan(valid=True, zone="town")
+        for i, cue in enumerate([loading, loading, town, town, town, town, town]):
+            with self.subTest(tick=i):
+                brain.set_navigation_active(self.controller.navigation_active)
+                stamp = self.clock.advance(0.1)
+                pending = PreparedScan(
+                    brain._scan_gen,
+                    UiFrameScan(zone_ocr="Clearfell Encampment" if cue is town else None),
+                    stamp,
+                    gray=np.zeros((8, 8)) if cue is town else None,
+                    quest=cue,
+                )
+                tel = dict(
+                    _make_tel(), captured_at=stamp, screen_only=i % 2 == 0, recommendation_valid=i % 2 == 1
+                )
+                out, _ = brain.commit_scan_and_decide(pending, tel)
+                self.assertEqual(self.controller.apply(out), "MACRO PAUSED")
+                self.assertTrue(self.controller.navigation_active)
+                self.assertFalse(any(out["control"]["buttons"].values()))
+        self.assertEqual(brain.current_step.id, "a1_town")
+        self.assertEqual(brain.macro_state, "TOWN")
+        self.assertFalse(self.backend.events)
+
     def test_dodge_uses_updated_direction_after_releasing_attack(self) -> None:
         self.controller.apply(_make_tel())
         self.clock.advance(0.04)

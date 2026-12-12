@@ -619,6 +619,9 @@ class CampaignMacroBrain:
             if ctrl_out is not None:
                 self._timing.bind(ctrl_out)
                 if ctrl_out.get("pause_inputs"):
+                    # A screen-confirmed pause is valid even while the model warms up.
+                    # Toggling into WAIT here would restart it and break area confirmation.
+                    force_valid = True
                     self._flask.reset(now)
                 out["control"] = ctrl_out
             if force_valid:
