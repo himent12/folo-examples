@@ -197,6 +197,57 @@ class RigidityTests(unittest.TestCase):
         self.assertFalse(h.rigid(self.pos, self.aspect, stale=False))
         self.assertTrue(h.rigid((0.42, 0.36), self.aspect, stale=False))
 
+    def test_slow_scans_still_need_two_distinct_snapshots(self):
+        h = SceneHistory().step(self.gray, 0, (0, 0), self.aspect, None, ())
+        h = h.step(self.gray, 0.26, (0, 0), self.aspect, None, ())
+        self.assertFalse(h.rigid(self.pos, self.aspect, stale=False))
+        current = h.step(self.gray, 0.54, (0, 0), self.aspect, None, ())
+        self.assertTrue(current.rigid(self.pos, self.aspect, stale=False))
+        self.assertFalse(
+            h.step(self.gray, 0.66, (0, 0), self.aspect, None, ()).rigid(self.pos, self.aspect, stale=False)
+        )
+
+    def test_earlier_kill_in_pack_does_not_trigger_pursuit(self):
+        from unittest.mock import patch
+
+        from live_poe2_encounter import observe
+
+        frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 2, 0), 2, 1)
+        rgb = np.repeat(frame[:, :, None], 3, axis=2)
+        first, second = (0.605, 0.45), (0.405, 0.45)
+        box = {"class_id": 1, "cx": 0.595, "cy": 0.45, "score": 0.96}
+        prior = observe(rgb, [], 0.14, None)
+        history = replace(prior.history, kills=((first, 0.0), (second, 0.14)))
+        prior = replace(prior, history=history, fallen=second, last_kill=0.14)
+        with patch("live_poe2_encounter._motion", return_value=((-0.01, 0), ())):
+            e = observe(rgb, [box], 0.28, prior)
+            self.assertIsNone(e.target)
+            self.assertFalse(e.pack)
+            # A recent live cue beside the older body allows reacquisition.
+            live = replace(prior, history=replace(history, live=((first, 0.14),)))
+            e = observe(rgb, [box], 0.28, live)
+            self.assertEqual(e.target.source, "FOLO")
+            self.assertTrue(e.pack)
+
+    def test_post_kill_rigid_detection_outside_reach_only_gets_a_hover(self):
+        from live_poe2_encounter import observe
+
+        frame = np.repeat(np.repeat(self.gray.astype(np.uint8), 2, 0), 2, 1)
+        rgb = np.repeat(frame[:, :, None], 3, axis=2)
+        box = {"class_id": 1, "cx": 0.595, "cy": 0.45, "score": 0.96}
+        prior = observe(rgb, [], 0.0, None)
+        prior = observe(rgb, [], 0.26, prior)
+        old = observe(rgb, [box], 0.52, prior)
+        self.assertEqual(old.target.source, "FOLO")
+        self.assertIsNotNone(melee_command(old, old.time, (0.5, 0.45), None))
+        # This patch lies outside the exact kill radius but inside the pack.
+        history = replace(prior.history, kills=(((0.67, 0.45), -3.0),))
+        duplicate = dict(box, cx=0.60)
+        e = observe(rgb, [box, duplicate], 0.52, replace(prior, history=history))
+        self.assertEqual(e.target.source, "FOLO proposal")
+        self.assertFalse(e.pack)
+        self.assertIsNone(melee_command(e, e.time, (0.5, 0.45), None))
+
     def test_rigidity_veto_only_applies_to_model_only_swings(self):
         target = Target(self.pos, "FOLO", 0.92)
         e = Encounter(0, self.gray, (), target, 0, self.aspect, rigid=True)

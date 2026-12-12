@@ -692,7 +692,7 @@ def observe(
         # Inside melee range, require motion through the center of a faint box.
         tight = score < 0.25 and distance < 0.19
         moving = any(_distance(xy, p, aspect) < (0.035 if tight else 0.06) for p in motion)
-        if fallen and _distance(xy, fallen, aspect) < 0.094:
+        if (fallen and _distance(xy, fallen, aspect) < 0.094) or history.grave_age(xy, aspect, 0.094) < 3.5:
             # The death animation moves and can produce a very strong box.
             # Reacquire here only from a live outline or health bar.
             continue
@@ -800,6 +800,16 @@ def observe(
         )
         if rigid or recheck:
             history = history.inspected(target.xy)
+    if (
+        rigid
+        and not boss_active
+        and target
+        and (recovering or history.grave_age(target.xy, aspect, 0.18) < 6.0)
+    ):
+        # Inspect a rigid post-kill detection with the cursor only. Even just
+        # outside striking range, don't chase it or count it toward a pack.
+        pack = tuple(t for t in pack if t.source != "FOLO" or _distance(t.xy, target.xy, aspect) >= 0.04)
+        target = Target(target.xy, "FOLO proposal", min(target.score, 0.72))
     if (
         not boss_active
         and target

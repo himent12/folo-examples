@@ -61,9 +61,12 @@ readings while preserving the cooldown of a successful flask press.
 | `TRANSITION`, `TOWN` | Suspends inputs during loading and area confirmation, then in town. A vanished boss bar alone cannot complete the step. |
 
 The combat tracker compares potential targets with nearby terrain after camera
-alignment. This helps reject a corpse even when the detector is confident. A still
-unhighlighted enemy can be missed. Flash effects, a customized HUD, occlusion, or a
-dark overlay can also cause missed cues. The Miller's crimson warning is useful for
+alignment. It remembers up to eight recent kills as the camera moves. A model box
+over a rigid patch near a recent kill can prompt a hover, but the Monk won't chase
+it or count it toward a crowd. A new outline or health bar can restore a target.
+The comparison needs distinct earlier scans, even when scans slow to about four
+per second. A still, unhighlighted enemy can be missed. Flash effects, a customized
+HUD, occlusion, or a dark overlay can also hide cues. The Miller's crimson warning is useful for
 heavy attacks. Ordinary swings can arrive without it. A visible dry bottle only says
 that there is no usable dose. It does not reveal the exact remaining charge count.
 
