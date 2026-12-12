@@ -225,6 +225,20 @@ class QuillRaySyntheticTests(unittest.TestCase):
         history = scan_quills(before, 0, None, (0, 0))
         self.assertIsNone(scan_quills(after, 0.10, history, (0, 0)).incoming)
 
+    def test_crossfire_uses_an_open_lane_even_with_a_blocked_first_bearing(self):
+        frame = dark_beach()
+        draw_quill_streak(frame, (520, 164), (480, 164))
+        draw_quill_streak(frame, (324, 300), (324, 260))
+        quills = scan_quills(frame, 1.0, None, (0, 0))
+        self.assertGreater(quills.incoming[0], 0.7)
+        route = MapRoute((1, 0), None, np.zeros((1, 1)), (), None, (10, 1, 1, 1, 10, 1, 1, 1))
+        scene = Encounter(1.0, route.walls, (), None, 1.0, 16 / 9, quills=quills)
+        escape = Survival().update(1.0, 1.0, scene, route, (1, 0))
+        self.assertIsNotNone(escape)
+        self.assertTrue(escape.roll and escape.volley)
+        self.assertLess(escape.direction[0], -0.9)
+        self.assertIsNone(Survival().update(1.0, 1.0, scene, replace(route, clearance=(2,) * 8), (1, 0)))
+
     def test_blocked_quill_can_still_evade_a_second_windup(self):
         route = MapRoute((1, 0), None, np.zeros((1, 1)), (), None, (10, 1, 1, 1, 10, 1, 1, 1))
         quills = Quills(1.0, (0.75, 0.46), None)

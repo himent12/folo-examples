@@ -24,6 +24,7 @@ class Quills:
     sparks: tuple[tuple[float, float, float, float], ...] = ()
     exits: tuple[tuple[float, float], ...] = ()
     lightning: tuple[tuple[float, float], ...] = ()
+    others: tuple[Vec, ...] = ()
 
 
 def _orange(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -248,9 +249,16 @@ def scan_quills(rgb: np.ndarray, now: float, previous: Quills | None, shift: Vec
             (direction > 0, align, -radius, angle, ((cx + _HERO[0]) / 640, (cy + _HERO[1]) / 360))
         )
     blue = blue[-8:]
-    best = max(
-        (c for c in candidates if all(math.cos(c[3] - a) < math.cos(0.60) for _, a in blue)), default=None
+    rays = sorted(
+        (c for c in candidates if all(math.cos(c[3] - a) < math.cos(0.60) for _, a in blue)), reverse=True
     )
-    if best:
-        exits.append((now, best[3]))
-    return Quills(now, best[4] if best else None, cells, tuple(sparks), tuple(exits[-6:]), tuple(blue))
+    exits.extend((now, c[3]) for c in reversed(rays[:6]))
+    return Quills(
+        now,
+        rays[0][4] if rays else None,
+        cells,
+        tuple(sparks),
+        tuple(exits[-6:]),
+        tuple(blue),
+        tuple(c[4] for c in rays[1:]),
+    )

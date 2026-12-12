@@ -228,8 +228,9 @@ class Survival:
         tap_status: TapStatus | None,
         *,
         airborne: bool,
+        others: tuple[Vec, ...] = (),
     ) -> Withdrawal | None:
-        direction = sidestep(source, route.clearance, heading, airborne=airborne)
+        direction = sidestep(source, route.clearance, heading, airborne=airborne, others=others)
         if direction is None:
             return None
         self._sidestep = direction
@@ -346,10 +347,12 @@ class Survival:
             self._roll_due = math.inf
         # An incoming quill can outlive its source and arrive between consecutive
         # strikes. Keep moving across its path even if the first hit lowered life.
-        ray = scene.quills.incoming if scene.quills and not scene.boss_active else None
+        rays = scene.quills if not scene.boss_active else None
         can_roll = now - self._last_roll >= 1.20
-        if ray and can_roll and 0 <= now - scene.time < 0.15:
-            dodge = self._evade_quill(ray, route, heading, now, tap_status, airborne=True)
+        if rays and rays.incoming and can_roll and 0 <= now - scene.time < 0.15:
+            dodge = self._evade_quill(
+                rays.incoming, route, heading, now, tap_status, airborne=True, others=rays.others
+            )
             if dodge is not None:
                 return dodge
         if self._airborne and self._sidestep and not self._leaving_pack and now < self._cross_until:
