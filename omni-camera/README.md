@@ -175,3 +175,37 @@ same images with a null previous action and with logged action zero. At threshol
 Q4 270–300, the two group errors were 0.01587 and 0.01602. Individual errors were 0.00319
 and 0.00318, with 1,574 and 1,572 paired targets. The small differences and different
 pair counts give little reason to prefer either action setting.
+
+## Streaming video
+
+[FOLO PR #1134](https://github.com/himent12/folo/pull/1134) adds the required
+`folo omni detect --stdin-rgb24` command. Check that flag is present in your CLI.
+The earlier revision pinned for offline Colab training predates streaming.
+
+`live.py` accepts packed BGR24 on stdin. It writes a 1280×720 BGR24 program on stdout,
+one frame per input frame, with no header or audio. It samples the court about six times
+per second and keeps one temporal model and one director alive. No PNGs or replay logs
+are created. The lightweight mode follows the players. It skips both tiled ball detectors,
+so the offline ball scores above do not apply.
+
+Use a binary-safe shell such as Bash. This example takes a 16:9 source and explicitly
+sets the size and cadence of the raw stream. Omit `-re` to process it as fast as possible.
+
+```sh
+set -o pipefail
+ffmpeg -v error -re -i game.mp4 -vf 'fps=30000/1001,scale=1280:720' -pix_fmt bgr24 -f rawvideo - |
+  python ../omni-camera/live.py dual/weights/best.folo --size 1280 720 --fps 29.97003 |
+  ffmpeg -v error -f rawvideo -pixel_format bgr24 -video_size 1280x720 -framerate 30000/1001 -i - -c:v libx264 -pix_fmt yuv420p live.mp4
+```
+
+Use `--device cpu` without a supported GPU, `--wide` for the larger overview model, or
+`--roi LEFT TOP RIGHT BOTTOM` to adjust the court. For a capture device, replace the first
+FFmpeg input with the device and match the actual pixel format, size and frame rate.
+The adapter waits for each detection before emitting that frame. It applies backpressure
+and never drops frames on its own. Test throughput on your hardware before going live.
+
+On the Q4 300–330 clip a Windows CPU run processed all 900 frames in 21.39 seconds
+(42.1 fps) with the 320×96 overview and a debug FOLO build on an i7-14700KF.
+This was an unpaced file replay including 4K decoding, scaling to 720p, inference,
+cropping and H.264 encoding, with four FFmpeg threads for each codec. It measures
+throughput. A physical capture device, network and audio path were outside this test.
