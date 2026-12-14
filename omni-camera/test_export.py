@@ -16,11 +16,11 @@ from tiles import detect_tiles
 
 class TileTests(unittest.TestCase):
     def test_model_pixels_round_trip_above_roi(self):
-        box = dict(name="basketball", x1=90, x2=102, y1=44, y2=52, score=0.93)
-        record = dict(event="frame", frame_index=0, detections=[box])
-        samples = [dict(detections=[])]
+        box = {"name": "basketball", "x1": 90, "x2": 102, "y1": 44, "y2": 52, "score": 0.93}
+        record = {"event": "frame", "frame_index": 0, "detections": [box]}
+        samples = [{"detections": []}]
         roi = [0.1, 0.3, 0.9, 0.7]
-        meta = dict(roi=roi, width=3840, height=2160)
+        meta = {"roi": roi, "width": 3840, "height": 2160}
         with patch("tiles.subprocess.Popen") as popen:
             child = popen.return_value.__enter__.return_value
             child.stdout = [json.dumps(record)]
