@@ -38,6 +38,14 @@ class MetricsTests(unittest.TestCase):
         self.assertAlmostEqual(result["methods"]["copy"]["paired_center_error"], 0.02)
         self.assertAlmostEqual(result["methods"]["velocity"]["paired_center_error"], 0.0)
 
+    def test_labeled_empty_frame_counts_false_positives(self):
+        meta = {"width": 100, "height": 50, "stride": 1, "fps": 10}
+        rows = [{"players": [(0.5, 0.4)], "forecast": [(0.5, 0.4)]}] * 4
+        # Frame two is explicitly empty. Frame three is unlabeled.
+        report = diagnostics(rows, meta, {"1": [[49, 19, 2, 2, 0]], "2": []})
+        self.assertEqual(report["frames"], 2)
+        self.assertEqual(report["methods"]["omni"]["precision"], 0.5)
+
     def test_ap_interpolates_and_counts_misses(self):
         self.assertAlmostEqual(average_precision([(0.9, False), (0.8, True)], 2), 0.5 * 51 / 101)
         self.assertIsNone(average_precision([], 0))
@@ -53,12 +61,15 @@ class MetricsTests(unittest.TestCase):
             "roi": [0.25, 0.25, 0.75, 0.75],
             "sha256": "a" * 64,
         }
-        data = {"meta": meta, "samples": [{"detections": [box, box, dict(box, tile=True)]}]}
+        data = {"meta": meta, "samples": [{"frame_index": 0, "detections": [box, box, dict(box, tile=True)]}]}
         truth = {"sha256": "a" * 64, "0": [[90, 45, 20, 10, 1]]}
         ball = overview(data, truth)["ball"]
         self.assertEqual(ball["ap50"], 1)
         self.assertEqual(ball["center_hits"], 1)
         self.assertEqual(ball["center_false_positives"], 1)
+        data["samples"][0]["frame_index"] = 1
+        with self.assertRaisesRegex(ValueError, "order"):
+            overview(data, truth)
         data["samples"] = []
         with self.assertRaisesRegex(ValueError, "Incomplete"):
             overview(data, truth)

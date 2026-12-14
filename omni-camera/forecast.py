@@ -43,18 +43,17 @@ def diagnostics(rows, meta, truth):
     targets = paired = possible = 0
     paired_errors = {name: [] for name in methods}
     for i in range(0, len(rows) - stride, stride):
-        pts = [
-            ((x + a / 2) / w, (y + b / 2) / h) for x, y, a, b, c in truth.get(str(i + stride), []) if c == 0
-        ]
-        if not pts:
+        boxes = truth.get(str(i + stride))
+        if boxes is None:
             continue
+        pts = [((x + a / 2) / w, (y + b / 2) / h) for x, y, a, b, c in boxes if c == 0]
         targets += len(pts)
         possible += 1
         current = rows[i]["players"]
         future = rows[i]["forecast"]
         past = rows[i - stride]["players"] if i else []
         candidates = {"copy": current, "velocity": extrapolate(past, current, aspect), "omni": future}
-        complete = all(len(v) >= 3 for v in candidates.values())
+        complete = bool(pts) and all(len(v) >= 3 for v in candidates.values())
         paired += int(complete)
         overlap = set(range(len(pts)))
         pairs = {}

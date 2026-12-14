@@ -11,7 +11,7 @@ from replay import check_truth, read
 def combine(rgb, motion):
     """Retain the RGB overview and pool nearby ball scores in source coordinates."""
     meta, other = rgb["meta"], motion["meta"]
-    check_truth(meta, other)
+    check_truth(meta, other, "Spotter logs are missing hashes or came from different recordings")
     if (
         not meta.get("spotter")
         or meta.get("motion")

@@ -10,7 +10,17 @@ from director import BallTrack, Director, group, points
 from forecast import diagnostics
 
 
+def check_samples(data):
+    """Reject missing or reordered inference records before scoring or directing."""
+    meta, samples = data["meta"], data["samples"]
+    if len(samples) != len(range(0, meta["frames"], meta["stride"])):
+        raise ValueError("Incomplete detection log")
+    if any(row.get("frame_index") != i for i, row in enumerate(samples)):
+        raise ValueError("Detection frame order mismatch")
+
+
 def plan(data, threshold=0.4, forecast=True):
+    check_samples(data)
     meta, samples = data["meta"], data["samples"]
     stride, fps = meta["stride"], meta["fps"]
     director = Director(meta["width"] / meta["height"])
@@ -99,9 +109,9 @@ def stats(rows, meta, truth=None):
     return report
 
 
-def check_truth(meta, truth):
+def check_truth(meta, truth, message="Truth labels do not match inference log"):
     if not re.fullmatch("[a-f0-9]{64}", str(meta.get("sha256"))) or truth.get("sha256") != meta["sha256"]:
-        raise ValueError("Truth labels do not match inference log")
+        raise ValueError(message)
 
 
 def evaluate(data, rows, threshold, truth=None):

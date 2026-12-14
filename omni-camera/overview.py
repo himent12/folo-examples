@@ -6,7 +6,7 @@ from math import hypot
 from pathlib import Path
 
 from director import overlap
-from replay import check_truth, read
+from replay import check_samples, check_truth, read
 
 
 def average_precision(scores, total):
@@ -79,8 +79,7 @@ def evaluate_class(data, truth, cls, threshold):
 def overview(data, truth, threshold=0.25):
     meta = data["meta"]
     check_truth(meta, truth)
-    if len(data["samples"]) != len(range(0, meta["frames"], meta["stride"])):
-        raise ValueError("Incomplete detection log")
+    check_samples(data)
     return {name: evaluate_class(data, truth, cls, threshold) for cls, name in enumerate(("player", "ball"))}
 
 
