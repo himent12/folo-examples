@@ -150,6 +150,7 @@ class Director:
             self.started = True
 
     def tick(self, dt):
+        self.started = True
         x, y, width = self.axes
         gx, gy, gw = self.goal
         while dt > 0:

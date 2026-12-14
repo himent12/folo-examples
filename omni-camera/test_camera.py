@@ -66,6 +66,20 @@ class CameraTests(unittest.TestCase):
         self.assertEqual(result["ball_localization"]["hits"], 0)
         self.assertEqual(result["ball_localization"]["labeled_samples"], 1)
 
+    def test_delayed_acquisition_eases_in(self):
+        d = Director()
+        d.observe([], None, [], 1 / 6)
+        d.tick(1 / 30)
+        d.observe([], (0.1, 0.5), [], 1 / 6)
+        left, _, right, _ = d.tick(1 / 30)
+        self.assertGreater(right - left, 0.98)
+
+    def test_reject_mismatched_annotations(self):
+        data = sequence()
+        data["meta"]["sha256"] = "first"
+        with self.assertRaisesRegex(ValueError, "Truth labels"):
+            evaluate(data, plan(data), 0.4, {"sha256": "second"})
+
     def test_no_future_frame_leakage(self):
         data = sequence()
         changed = deepcopy(data)
