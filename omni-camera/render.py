@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
 from contextlib import ExitStack, contextmanager, suppress
@@ -88,6 +89,35 @@ def monitor(image, output, row, fps):
     return screen
 
 
+def first_timestamp(binary, video):
+    """Read the presentation time of frame zero, including container edit lists."""
+    probe = subprocess.run(
+        [
+            binary,
+            "-nostdin",
+            "-hide_banner",
+            "-copyts",
+            "-i",
+            str(video),
+            "-map",
+            "0:v:0",
+            "-vf",
+            "showinfo",
+            "-frames:v",
+            "1",
+            "-f",
+            "null",
+            "-",
+        ],
+        stderr=subprocess.PIPE,
+        check=True,
+    )
+    match = re.search(rb"\bn:\s*0\s+pts:\s*-?\d+\s+pts_time:\s*([-\d.eE+]+)", probe.stderr)
+    if match is None:
+        raise ValueError(f"Cannot read video start time for {video}")
+    return float(match[1])
+
+
 @contextmanager
 def encoder(dest, size, fps, video):
     binary = shutil.which("ffmpeg")
@@ -100,6 +130,7 @@ def encoder(dest, size, fps, video):
         "-loglevel",
         "error",
         "-y",
+        "-copyts",
         "-f",
         "rawvideo",
         "-pix_fmt",
@@ -110,6 +141,8 @@ def encoder(dest, size, fps, video):
         str(fps),
         "-i",
         "-",
+        "-itsoffset",
+        str(-first_timestamp(binary, video)),
         "-i",
         str(video),
         "-map",
@@ -117,7 +150,7 @@ def encoder(dest, size, fps, video):
         "-map",
         "1:a:0?",
         "-af",
-        "apad",
+        "aresample=async=1:first_pts=0,apad",
         "-c:a",
         "aac",
         "-c:v",

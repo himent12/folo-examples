@@ -41,14 +41,54 @@ class EncoderTests(unittest.TestCase):
 
             ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
         with TemporaryDirectory() as temp:
-            audio = Path(temp) / "short.wav"
+            audio = Path(temp) / "offset.mp4"
             video = Path(temp) / "muxed.mp4"
             subprocess.run(
-                [ffmpeg, "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc", "-t", "0.1", str(audio)],
+                [
+                    ffmpeg,
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=size=64x64:rate=30:duration=1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=duration=0.1",
+                    "-filter_complex",
+                    "[0:v]setpts=PTS+0.5/TB[v];[1:a]adelay=500:all=1[a]",
+                    "-map",
+                    "[v]",
+                    "-map",
+                    "[a]",
+                    "-fps_mode",
+                    "passthrough",
+                    str(audio),
+                ],
                 check=True,
             )
             with encoder(video, "64x64", 30, audio) as pipe:
                 pipe.write(np.zeros((30, 64, 64, 3), dtype=np.uint8).tobytes())
+            pcm = subprocess.check_output(
+                [
+                    ffmpeg,
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(video),
+                    "-ar",
+                    "8000",
+                    "-ac",
+                    "1",
+                    "-f",
+                    "s16le",
+                    "-",
+                ]
+            )
+            samples = np.abs(np.frombuffer(pcm, dtype="<i2"))
+            self.assertGreater(samples[:600].max(), 500)
+            self.assertLess(samples[3200:4800].max(), 100)
             cap = cv2.VideoCapture(str(video))
             try:
                 self.assertEqual(sum(1 for _ in iter(cap.grab, False)), 30)

@@ -22,7 +22,15 @@ def sample(x):
 
 def sequence():
     return {
-        "meta": {"width": 1920, "height": 1080, "stride": 5, "fps": 30, "frames": 60, "roi": [0, 0, 1, 1]},
+        "meta": {
+            "sha256": "a" * 64,
+            "width": 1920,
+            "height": 1080,
+            "stride": 5,
+            "fps": 30,
+            "frames": 60,
+            "roi": [0, 0, 1, 1],
+        },
         "samples": [sample(0.2)] * 6 + [sample(0.8)] * 6,
     }
 
@@ -62,7 +70,7 @@ class CameraTests(unittest.TestCase):
     def test_ball_in_frame_is_distinct_from_localization(self):
         data = sequence()
         rows = plan(data)
-        truth = {"0": [[382, 539, 4, 2, 0], [382, 539, 4, 2, 1]]}
+        truth = {"sha256": "a" * 64, "0": [[382, 539, 4, 2, 0], [382, 539, 4, 2, 1]]}
         result = evaluate(data, rows, 0.5, truth)
         self.assertEqual(result["directed"]["ball_coverage"], 1.0)
         self.assertEqual(result["ball_localization"]["hits"], 0)
@@ -78,9 +86,12 @@ class CameraTests(unittest.TestCase):
 
     def test_reject_mismatched_annotations(self):
         data = sequence()
-        data["meta"]["sha256"] = "first"
+        del data["meta"]["sha256"]
         with self.assertRaisesRegex(ValueError, "Truth labels"):
-            evaluate(data, plan(data), 0.4, {"sha256": "second"})
+            evaluate(data, plan(data), 0.4, {})
+        data["meta"]["sha256"] = "a" * 64
+        with self.assertRaisesRegex(ValueError, "Truth labels"):
+            evaluate(data, plan(data), 0.4, {"sha256": "b" * 64})
 
     def test_no_future_frame_leakage(self):
         data = sequence()
@@ -129,7 +140,7 @@ class CameraTests(unittest.TestCase):
         data["samples"][5]["anticipated_detections"] = sample(0.8)["detections"]
         rows = plan(data)
         self.assertNotEqual(rows[25]["crop"], plan(data, forecast=False)[25]["crop"])
-        score = evaluate(data, rows, 0.4, {"30": [[1554, 539, 2, 2, 0]]})["next_sample"]
+        score = evaluate(data, rows, 0.4, {"sha256": "a" * 64, "30": [[1554, 539, 2, 2, 0]]})["next_sample"]
         self.assertEqual(score["pairs"], 1)
         self.assertLess(score["predicted_mae"], score["copy_mae"])
 
@@ -161,7 +172,7 @@ class CameraTests(unittest.TestCase):
     def test_truth_only_used_for_scoring(self):
         data = sequence()
         rows = plan(data)
-        truth = {"0": [[382, 539, 4, 2, 0], [1910, 500, 8, 8, 1]]}
+        truth = {"sha256": "a" * 64, "0": [[382, 539, 4, 2, 0], [1910, 500, 8, 8, 1]]}
         result = evaluate(data, rows, 0.25, truth)
         self.assertEqual(result["directed"]["missed_ball_frames"], [0])
         self.assertEqual(result["directed"]["player_coverage"], 1.0)

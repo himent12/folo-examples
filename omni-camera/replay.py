@@ -2,6 +2,7 @@
 
 import itertools
 import json
+import re
 from math import sqrt
 from statistics import mean
 
@@ -95,7 +96,9 @@ def stats(rows, meta, truth=None):
 
 def evaluate(data, rows, threshold, truth=None):
     meta = data["meta"]
-    if truth is not None and truth.get("sha256") != meta.get("sha256"):
+    if truth is not None and (
+        not re.fullmatch("[a-f0-9]{64}", str(meta.get("sha256"))) or truth.get("sha256") != meta["sha256"]
+    ):
         raise ValueError("Truth labels do not match inference log")
     report = stats(rows, meta, truth)
     result = {
