@@ -1,5 +1,8 @@
 name: Examples
 on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 6 * * 1"
   pull_request:
   push:
     branches: [main]
@@ -7,6 +10,7 @@ permissions:
   contents: read
 jobs:
   rust:
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

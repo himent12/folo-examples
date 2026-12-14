@@ -392,7 +392,7 @@ pub(crate) fn can_use_fast_future_rl_features(
 }
 
 /// Evaluate batched terminal critic values `[B]` in strict `F32` (under `with_autocast(false)`),
-/// supporting both v1 (`LegacyPool` V-critic) and v2 (`GeoSpatial + SimNorm + 65-bin Q-Critic`)
+/// supporting `LegacyPool`, `GeoSpatial` and `ObjectRelations` modes for
 /// `OmniActorCritic` checkpoints as well as `WorldValueHead` on both `F32` and `F16` world models.
 ///
 /// When `batched.prior_mode() == BatchedPriorMode::FuturePyramidReuse` and `last_future` (matching
@@ -845,7 +845,7 @@ mod tests {
             let s2 = batched.step_batch(&step_acts).unwrap();
             let last_fp = s2.future_pyramid.as_ref();
 
-            for ac in [&ac_v1, &ac_v2] {
+            for ac in [&ac_v1, &ac_v2, &relations] {
                 // Fast FuturePyramid path (when FuturePyramidReuse) + batched-state fallback path.
                 let vals_fast =
                     eval_batched_critic_values(Some(ac), None, &batched, last_fp, prev_f3.as_ref()).unwrap();
