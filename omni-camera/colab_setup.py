@@ -37,7 +37,12 @@ def setup():
         run("sh", "rustup-init.sh", "-y", "--profile", "minimal")
     repo = Path("folo").resolve()
     os.environ["PATH"] = f"{repo}/target/release:{Path.home()}/.cargo/bin:" + os.environ["PATH"]
-    if not repo.exists():
+    if (
+        not repo.exists()
+        or subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"], check=False, capture_output=True
+        ).returncode
+    ):
         run("git", "init", "-q", str(repo))
         run("git", "fetch", "--depth=1", "https://github.com/himent12/folo.git", REV, cwd=repo)
         run("git", "checkout", "-q", "--detach", REV, cwd=repo)

@@ -4,8 +4,9 @@ import argparse
 import json
 import shutil
 import subprocess
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import cv2
 import numpy as np
@@ -137,8 +138,11 @@ def encoder(dest, size, fps, video):
     with subprocess.Popen(cmd, stdin=subprocess.PIPE) as proc:
         try:
             yield proc.stdin
-        finally:
-            proc.stdin.close()
+        except BaseException:
+            with suppress(OSError):
+                proc.stdin.close()
+            raise
+        proc.stdin.close()
         if proc.wait():
             raise RuntimeError(f"Encoding {dest} failed")
 
@@ -153,6 +157,23 @@ def render(video, data, dest, threshold, review, truth):
     target = dest / "program.mp4"
     if video.resolve() in (target.resolve(), (dest / "review.mp4").resolve()):
         raise ValueError("Choose an output directory separate from the source video")
+    with TemporaryDirectory(dir=dest) as staging:
+        folder = Path(staging)
+        export(video, rows, fps, meta, folder, review)
+        outputs = ["program.mp4", "metrics.json", "camera.jsonl"]
+        if review:
+            outputs.append("review.mp4")
+        (folder / "metrics.json").write_text(json.dumps(report, indent=2))
+        with (folder / "camera.jsonl").open("w") as file:
+            for row in rows:
+                file.write(json.dumps(row) + "\n")
+        for name in outputs:
+            (folder / name).replace(dest / name)
+    print(target, {k: v for k, v in report["directed"].items() if not isinstance(v, list)})
+
+
+def export(video, rows, fps, meta, dest, review):
+    target = dest / "program.mp4"
     with ExitStack() as stack:
         cap = cv2.VideoCapture(str(video))
         stack.callback(cap.release)
@@ -171,11 +192,6 @@ def render(video, data, dest, threshold, review, truth):
                 debug.write(monitor(image, output, row, fps).tobytes())
         if cap.grab():
             raise ValueError("Source longer than inference log")
-    (dest / "metrics.json").write_text(json.dumps(report, indent=2))
-    with (dest / "camera.jsonl").open("w") as file:
-        for row in rows:
-            file.write(json.dumps(row) + "\n")
-    print(target, {k: v for k, v in report["directed"].items() if not isinstance(v, list)})
 
 
 if __name__ == "__main__":

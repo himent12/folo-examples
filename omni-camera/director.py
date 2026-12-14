@@ -51,13 +51,19 @@ class BallTrack:
         return None
 
 
+BALL_NAMES = ("ball", "sports ball", "basketball")
+
+
 def points(boxes, roi, threshold, track=None):
     left, top, right, bottom = roi
     players, balls = [], []
     kept = []
     for b in sorted(boxes, key=lambda item: -item["score"]):
         name = b["name"].lower()
-        if b["score"] < threshold:
+        if name in BALL_NAMES and track is not None:
+            if not b.get("tile"):
+                continue
+        elif b["score"] < threshold:
             continue
         x = left + (right - left) * (b["x1"] + b["x2"]) / 2
         y = top + (bottom - top) * (b["y1"] + b["y2"]) / 2
@@ -66,7 +72,7 @@ def points(boxes, roi, threshold, track=None):
                 continue
             kept.append(b)
             players.append((x, y))
-        elif name in ("ball", "sports ball", "basketball"):
+        elif name in BALL_NAMES:
             balls.append((b["score"], x, y))
     if track is not None:
         return players, track.update(balls)
@@ -114,7 +120,7 @@ class Director:
             self.ball_age = 0.0
         if len(players) < 3 and ball is None:
             self.lost += interval
-            self.state = "HOLD"
+            self.state = "HOLD" if self.last is not None else "WIDE"
             if self.lost >= 0.55:
                 self.goal = (0.5, 0.5, self.max_width)
                 self.velocity = 0.0
@@ -124,7 +130,7 @@ class Director:
         x, y, span = group(players) if len(players) >= 3 else (*ball, 0.0)
         if self.last is not None:
             v = clamp((x - self.last) / (interval + self.lost), -0.28, 0.28)
-            self.velocity += (v - self.velocity) * (1 - exp(-interval / 0.28))
+            self.velocity += (v - self.velocity) * (1 - exp(-(interval + self.lost) / 0.28))
         self.last = x
         self.lost = 0.0
         lead = self.velocity * 0.39
@@ -140,10 +146,12 @@ class Director:
             gain = 1.0 - 0.5 * self.ball_age
             x += gain * clamp(delta * 0.24, -0.09, 0.09)
             room = abs(bx - x) + 0.075
-            width = max(width, min(0.86, 2 * room))
+            width = min(self.max_width, max(width, min(0.86, 2 * room)))
             x += gain * clamp(bx - x, -0.12, 0.12) * clamp((room - width * 0.5) * 10, 0.0, 1.0)
             y += clamp((by - y) * 0.15, -0.04, 0.04)
-        self.goal = (x, y - 0.012, min(self.max_width, width))
+        width = min(self.max_width, width)
+        height = min(1.0, width * self.aspect)
+        self.goal = (clamp(x, width / 2, 1 - width / 2), clamp(y - 0.012, height / 2, 1 - height / 2), width)
         self.state = "BALL" if ball else "PLAY"
         if not self.started:
             self.axes = [Axis(a) for a in self.goal]
@@ -158,6 +166,13 @@ class Director:
             x.move(gx, h, 5.4, 0.32, 0.65)
             y.move(gy, h, 3.0, 0.13, 0.34)
             width.move(gw, h, 4.0 if gw > width.pos else 2.6, 0.27, 0.55)
+            # Keep the spring at the boundary so it can reverse immediately.
+            for axis, extent in ((x, width.pos), (y, width.pos * self.aspect)):
+                edge = min(0.5, extent / 2)
+                if axis.pos < edge:
+                    axis.pos, axis.velocity = edge, max(0.0, axis.velocity)
+                if axis.pos > 1 - edge:
+                    axis.pos, axis.velocity = 1 - edge, min(0.0, axis.velocity)
             dt -= h
         w = clamp(width.pos, min(0.375, self.max_width), self.max_width)
         height = min(1.0, w * self.aspect)

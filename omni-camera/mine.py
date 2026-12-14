@@ -4,6 +4,7 @@ import argparse
 import json
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import cv2
 from detect import fingerprint
@@ -16,15 +17,18 @@ def mine(binary, model):
     roi = [0.1, 0.3, 0.9, 1368 / 2160]
     size, _ = grid(3840, 2160, roi)
     assert size == TILE
+    if any(Path("spots/images/train").glob("hard_*.png")):
+        raise ValueError("Mining needs a fresh set of training patches")
     for name in SPLITS["train"]:
         video = fetch(f"videos/{name}.mp4")
         truth = labels(name)
         meta = {"sha256": fingerprint(video), "roi": roi, "stride": stride, "width": 3840, "height": 2160}
-        log = Path("mining.json")
-        log.write_text(
-            json.dumps({"meta": meta, "samples": [{"detections": []} for _ in images(video, stride)]})
-        )
-        data = spot(video, log, model, binary)
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / "mining.json"
+            log.write_text(
+                json.dumps({"meta": meta, "samples": [{"detections": []} for _ in images(video, stride)]})
+            )
+            data = spot(video, log, model, binary)
         for frame, image in images(video, stride):
             ball = next((b for b in truth.get(frame, []) if b[-1] == 1), None)
             if ball is None:

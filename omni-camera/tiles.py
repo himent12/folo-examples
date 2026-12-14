@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 
 import cv2
 from detect import check_video
+from director import BALL_NAMES
 
 TILE = 480
 SIZE = 192
@@ -17,6 +18,8 @@ SIZE = 192
 def images(video, stride):
     cap = cv2.VideoCapture(str(video))
     try:
+        if not cap.isOpened():
+            raise ValueError(f"Cannot open video {video}")
         i = 0
         while cap.grab():
             if i % stride == 0:
@@ -25,6 +28,8 @@ def images(video, stride):
                     raise ValueError(f"Failed to decode frame {i}")
                 yield i, image
             i += 1
+        if not i:
+            raise ValueError(f"No frames decoded from {video}")
     finally:
         cap.release()
 
@@ -191,7 +196,7 @@ def detect_tiles(binary, model, device, folder, samples, meta, coords, size):
             idx, loc = divmod(seen, len(coords))
             x, y = coords[loc]
             for box in row["detections"]:
-                if box["name"] != "ball":
+                if box["name"].lower() not in BALL_NAMES:
                     continue
                 for key in ("x1", "x2"):
                     box[key] = ((x + size * box[key] / SIZE) / width - left) / (right - left)
