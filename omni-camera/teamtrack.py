@@ -111,6 +111,6 @@ if __name__ == "__main__":
     prepare(Path("court"))
     primary = fetch(f"videos/{TEST}.mp4")
     Path("truth.json").write_text(json.dumps({"sha256": fingerprint(primary), **labels(TEST)}))
-    for k, extra in enumerate(["Q4_side_480-510", "Q4_side_570-600"], 2):
+    for k, extra in enumerate(["Q4_side_480-510", "Q4_side_570-600", "Q4_side_300-330"], 2):
         video = fetch(f"videos/{extra}.mp4")
         Path(f"truth{k}.json").write_text(json.dumps({"sha256": fingerprint(video), **labels(extra)}))

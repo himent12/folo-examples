@@ -2,7 +2,7 @@
 
 Turn one stationary, wide basketball recording into a clean 1280×720 H.264 program, a side-by-side
 review monitor and a replayable log of camera decisions. Run [the Colab notebook](courtside.ipynb)
-on a fresh NVIDIA L4 runtime. It downloads real games and trains the models. Stop the runtime when done.
+on a fresh NVIDIA L4 runtime. It downloads real clips and trains the models. Stop the runtime when done.
 
 ## What the camera sees
 
@@ -73,7 +73,7 @@ See the [paper](https://arxiv.org/abs/2404.13868) and follow the dataset terms. 
 are committed. The selected side-view clips label all eleven tracks as people. Track 10 follows the
 ball in these clips. The loader checks the size convention before using it.
 
-Four Q2 clips supply 720 sampled training frames. Q4 270–300 is validation. The three test files use
+Four Q2 clips supply 720 sampled training frames. Q4 270–300 is validation. The three original test files use
 Q4 510–540, 480–510 and 570–600, with `truth.json`, `truth2.json` and `truth3.json` respectively.
 Each truth file carries the video SHA-256 and maps zero-based frame numbers to pixel `[x, y, width, height, class]` boxes with
 0 for player and 1 for ball. We used the first two test clips to tune the camera and reserved the
@@ -98,6 +98,80 @@ the held-out Q4 570-600 clip gave the following results.
 
 The player-group forecast erred by 2.54% of source width on average at the next sample, compared
 with 2.02% for copying the current prediction over 179 paired samples. The experiment gives no
-evidence of an anticipation advantage here. See [forecasting](https://github.com/himent12/folo/issues/1133),
+evidence of a group anticipation advantage here. See [forecasting](https://github.com/himent12/folo/issues/1133),
 [tiny ball detection](https://github.com/himent12/folo/issues/1131) and
 [streaming input](https://github.com/himent12/folo/issues/1132) for follow-up work.
+
+## Higher quality offline replay
+
+The optional second pass uses a 640×192 overview and two tile models. It doubles the number
+of tile evaluations to 54 per sample. The motion model sees red and green plus blue mixed
+with the absolute change in luminance over the last two source frames. It can miss a stationary
+ball. The RGB pass supplies a second estimate. Agreement within 0.5% of frame width helps
+start a track. A nearby weaker candidate can keep it going. Use footage close to 30 fps.
+
+After training the base models above, run these commands in the same working folder.
+
+```sh
+python ../omni-camera/train.py --stage wide
+python ../omni-camera/tiles.py --motion
+python ../omni-camera/detect.py Q4_side_570-600.mp4 widefit/weights/best.folo wide.json --wide --max-det 300
+python ../omni-camera/tiles.py --video Q4_side_570-600.mp4 --log wide.json --output rgb.json
+python ../omni-camera/tiles.py --video Q4_side_570-600.mp4 --log wide.json --motion --output motion.json
+python ../omni-camera/consensus.py rgb.json motion.json directed.json
+python ../omni-camera/render.py Q4_side_570-600.mp4 directed.json broadcast --review --truth truth3.json
+python ../omni-camera/overview.py wide.json --truth truth3.json
+```
+
+On the L4 the additional training took 695 seconds for the overview and 115 seconds for
+the motion model. The latter reached 0.7111 validation mAP50 on patches. On Q4 570–600,
+motion alone produced 143 hits and 25 wrong calls. Combining it with RGB produced the same
+number of hits with six fewer wrong calls. These trials used the same venue and ball.
+
+| Q4 interval | RGB hits / wrong | Combined hits / wrong | Ball in program, base → upgraded | Player coverage, base → upgraded |
+|---|---:|---:|---:|---:|
+| 510–540 (tuning) | 118 / 22 | 135 / 19 | 900 → 900 | 95.6% → 96.9% |
+| 480–510 (tuning) | 116 / 36 | 143 / 15 | 900 → 900 | 99.1% → 99.0% |
+| 570–600 (original check) | 140 / 18 | 143 / 19 | 900 → 900 | 96.7% → 100% |
+| 300–330 (additional check) | 120 / 32 | 142 / 20 | 884 → 900 | 97.5% → 97.2% |
+
+Each row has 180 inference samples and 900 output frames. Unreported samples are abstentions.
+The upgraded camera showed 57.5% of the original width on 570–600 and 55.1% on 300–330,
+versus 52.6% and 57.3% for the base. To repeat the additional check, use the 300–330 clip
+and `truth4.json`. It was left out of training and calibration.
+
+## Measuring tiny targets and forecasts
+
+`overview.py` excludes tile detections. It computes 101-point interpolated AP at IoU 0.5
+from the emitted boxes (confidence floor 0.05), plus one-to-one center matches within
+1% of source width at a default threshold of 0.25. Boxes outside the ROI still count as
+targets. Enlarged training labels are evaluated against the original test boxes.
+
+| Overview on Q4 510–540, 480–510, 570–600 | Player AP50 | Ball center hits / false positives |
+|---|---|---|
+| 320×96, max 30 | .939 / .891 / .911 | 0 / 0, 0 / 0, 0 / 0 |
+| 320×96, max 300 | .939 / .891 / .911 | 0 / 0, 0 / 0, 0 / 0 |
+| 640×192, max 300 | .962 / .913 / .941 | 0 / 6, 0 / 9, 0 / 4 |
+| 320×96, 12×12 ball labels, max 30 | .938 / .883 / untested | 0 / 8, 0 / 4, untested |
+
+Ball AP50 was zero for each of those runs. Increasing the candidate cap did not change
+the peak ball scores. This experiment leaves the underlying tiny-object problem open.
+
+`replay.py` reports the horizon, denominators, precision, recall and errors in `forecast`.
+It matches predicted and labeled centers one-to-one by ascending distance up to 4% of source
+width. The paired error is the mean Euclidean distance in units of image width for labeled
+players matched by all three methods. The metric tracks locations only.
+Velocity uses one previous sample and holds unmatched detections. Group MAE is horizontal,
+using paired samples where all methods have at least three detections.
+
+At 166.8 ms ahead on Q4 570–600 with the original model and threshold 0.4, 1,518 of
+1,790 targets were matched by all methods. Copy-last, velocity and Omni errors were
+0.00433, 0.00320 and 0.00299. Omni recall was 88.9% and precision was 89.8%.
+Raising the threshold to 0.7 reduced the error to 0.00290 but lowered recall to 82.0%.
+Repeat with `replay.py combined.json --truth truth3.json --threshold 0.7`.
+
+Run `python ../omni-camera/action_check.py` on the prepared validation set to compare the
+same images with a null previous action and with logged action zero. At threshold 0.4 on
+Q4 270–300, the two group errors were 0.01587 and 0.01602. Individual errors were 0.00319
+and 0.00318, with 1,574 and 1,572 paired targets. The small differences and different
+pair counts give little reason to prefer either action setting.
