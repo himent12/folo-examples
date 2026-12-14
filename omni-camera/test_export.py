@@ -47,6 +47,25 @@ class TileTests(unittest.TestCase):
 
 
 class EncoderTests(unittest.TestCase):
+    def test_microsecond_offset_uses_decimal_seconds(self):
+        from render import encoder
+
+        with patch("render.first_timestamp", return_value=0.00002), patch("render.subprocess.Popen") as proc:
+            proc.return_value.__enter__.return_value.wait.return_value = 0
+            with encoder("test.mp4", "64x64", 30, "original.mp4"):
+                pass
+            args = proc.call_args.args[0]
+            self.assertEqual(args[args.index("-itsoffset") + 1], "-0.000020")
+
+    def test_null_truth_is_not_optional(self):
+        from replay import read
+
+        with TemporaryDirectory() as temp:
+            truth = Path(temp) / "truth.json"
+            truth.write_text("null")
+            with self.assertRaisesRegex(ValueError, "JSON object"):
+                read(truth)
+
     def test_short_audio_keeps_every_frame(self):
         from render import encoder
 

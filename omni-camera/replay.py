@@ -152,7 +152,10 @@ def evaluate(data, rows, threshold, truth=None):
 
 
 def read(path):
-    return json.loads(path.read_text())
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected a JSON object in {path}")
+    return data
 
 
 if __name__ == "__main__":

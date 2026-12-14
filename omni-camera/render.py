@@ -142,7 +142,7 @@ def encoder(dest, size, fps, video):
         "-i",
         "-",
         "-itsoffset",
-        str(-first_timestamp(binary, video)),
+        f"{-first_timestamp(binary, video):.6f}",
         "-i",
         str(video),
         "-map",
