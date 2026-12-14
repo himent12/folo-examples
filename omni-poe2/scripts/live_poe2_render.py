@@ -877,7 +877,8 @@ class HudRenderer:
         mx = px + pw + 14
         mem_ch = int(finite_float(self._meta_val(tel, "memory_channels", 0)))
         rl_raw = str(self._meta_val(tel, "rl_mode", "Reward-Only MPC"))
-        rl_str = truncate_ellipsis(rl_raw.replace("GeoSpatial Q-Critic", "GeoSpatial Q"), 23)
+        rl_badge = rl_raw.replace("GeoSpatial Q-Critic", "GeoSpatial Q").replace("ObjectRelations", "Relations")
+        rl_str = truncate_ellipsis(rl_badge.replace("Relations Q-Critic", "Relations Q"), 23)
         for ry, k, v, vc in (
             (py + 2, "CRITIC", rl_str, VIOLET),
             (py + 38, "MEMORY", f"{mem_ch}ch Spatial" if mem_ch else "Stateless", FG),

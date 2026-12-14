@@ -333,6 +333,7 @@ pub fn rl_mode_label(ac_opt: Option<&OmniActorCritic>, vh_opt: Option<&WorldValu
         let feat = match cfg.feature_mode {
             OmniRlFeatureMode::GeoSpatial => "GeoSpatial",
             OmniRlFeatureMode::LegacyPool => "LegacyPool",
+            OmniRlFeatureMode::ObjectRelations => "ObjectRelations",
         };
         let crit = if cfg.use_q_critic { "Q-Critic" } else { "V-Critic" };
         format!("{feat} {crit} ({}b)", cfg.twohot.num_bins)
@@ -391,7 +392,7 @@ pub(crate) fn can_use_fast_future_rl_features(
 }
 
 /// Evaluate batched terminal critic values `[B]` in strict `F32` (under `with_autocast(false)`),
-/// supporting both v1 (`LegacyPool` V-critic) and v2 (`GeoSpatial + SimNorm + 65-bin Q-Critic`)
+/// supporting `LegacyPool`, `GeoSpatial` and `ObjectRelations` modes for
 /// `OmniActorCritic` checkpoints as well as `WorldValueHead` on both `F32` and `F16` world models.
 ///
 /// When `batched.prior_mode() == BatchedPriorMode::FuturePyramidReuse` and `last_future` (matching
@@ -823,6 +824,10 @@ mod tests {
         let ac_v2 = OmniActorCritic::new(ac_v2_cfg, &mut Rng::seed(13)).unwrap();
         assert_eq!(rl_mode_label(Some(&ac_v2), None), "GeoSpatial Q-Critic (65b)");
 
+        let ranked = OmniActorCriticConfig::ranked_for_model(&mcfg).with_hidden_dim(32);
+        let relations = OmniActorCritic::new(ranked, &mut Rng::seed(14)).unwrap();
+        assert_eq!(rl_mode_label(Some(&relations), None), "ObjectRelations Q-Critic (65b)");
+
         let sample_cfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
         let frame = Image::from_raw(32, 32, vec![96u8; 32 * 32 * 3]).unwrap();
         let ctx_frames = [frame.clone(), frame];
@@ -840,7 +845,7 @@ mod tests {
             let s2 = batched.step_batch(&step_acts).unwrap();
             let last_fp = s2.future_pyramid.as_ref();
 
-            for ac in [&ac_v1, &ac_v2] {
+            for ac in [&ac_v1, &ac_v2, &relations] {
                 // Fast FuturePyramid path (when FuturePyramidReuse) + batched-state fallback path.
                 let vals_fast =
                     eval_batched_critic_values(Some(ac), None, &batched, last_fp, prev_f3.as_ref()).unwrap();
