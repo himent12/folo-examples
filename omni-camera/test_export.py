@@ -10,8 +10,23 @@ from unittest.mock import patch
 
 import cv2
 import numpy as np
+from detect import extract
 from director import BallTrack, points
 from tiles import detect_tiles
+
+
+class CaptureTests(unittest.TestCase):
+    def test_bad_roi_or_dimensions_release_decoder(self):
+        with patch("detect.cv2.VideoCapture") as factory:
+            cap = factory.return_value
+            cap.get.side_effect = [30, 640, 480] * 2
+            with self.assertRaisesRegex(ValueError, "ROI"):
+                extract("game", Path("."), [0.8, 0.2, 0.4, 0.9])
+            cap.release.assert_called_once()
+            cap.retrieve.return_value = (True, np.zeros((640, 480, 3), dtype=np.uint8))
+            with self.assertRaisesRegex(ValueError, "dimensions"):
+                extract("game", Path("."), [0, 0, 1, 1])
+            self.assertEqual(cap.release.call_count, 2)
 
 
 class TileTests(unittest.TestCase):

@@ -25,21 +25,23 @@ def check_video(video, meta):
 
 def extract(video, folder, roi):
     cap = cv2.VideoCapture(str(video))
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    if not cap.isOpened() or not 1 <= fps <= 240:
-        raise ValueError(f"Cannot open a constant-rate video at {video}")
-    stride = max(1, round(fps / 6))
-    w, h = (int(cap.get(k)) for k in (cv2.CAP_PROP_FRAME_WIDTH, cv2.CAP_PROP_FRAME_HEIGHT))
-    x, y, r, b = (round(v * size) for v, size in zip(roi, (w, h, w, h)))
-    if not (0 <= x < r <= w and 0 <= y < b <= h):
-        raise ValueError("ROI must be a nonempty rectangle within [0,1]")
-    frames = 0
     try:
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        if not cap.isOpened() or not 1 <= fps <= 240:
+            raise ValueError(f"Cannot open a constant-rate video at {video}")
+        stride = max(1, round(fps / 6))
+        w, h = (int(cap.get(k)) for k in (cv2.CAP_PROP_FRAME_WIDTH, cv2.CAP_PROP_FRAME_HEIGHT))
+        x, y, r, b = (round(v * size) for v, size in zip(roi, (w, h, w, h)))
+        if not (0 <= x < r <= w and 0 <= y < b <= h):
+            raise ValueError("ROI must be a nonempty rectangle within [0,1]")
+        frames = 0
         while cap.grab():
             if frames % stride == 0:
                 ok, image = cap.retrieve()
                 if not ok:
                     raise ValueError(f"Failed to decode frame {frames}")
+                if image.shape[:2] != (h, w):
+                    raise ValueError(f"Unexpected dimensions at frame {frames}")
                 small = cv2.resize(image[y:b, x:r], (320, 96), interpolation=cv2.INTER_AREA)
                 if not cv2.imwrite(str(folder / f"{frames:09}.png"), small):
                     raise OSError(folder)
