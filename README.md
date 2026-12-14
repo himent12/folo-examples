@@ -10,6 +10,7 @@ engine lean while making every showcase runnable directly against `folo`'s crate
 
 | Folder / Binary | What it does |
 |---|---|
+| [`omni-camera/`](omni-camera/README.md) | Courtside, a virtual basketball camera with temporal player forecasts, a tiled ball detector, 720p output and a Colab notebook. |
 | [`omni-poe2/`](omni-poe2/README.md) (`--bin omni-poe2`) | **Path of Exile 2 60+ Hz FOLO-Omni Co-Pilot**: single-plan GPU reflex (`177–220 Hz` on L4 with `folo-omni-m` 60.24M @ `256×256`), dual-rate Hybrid `SpatialMemoryCell`, continuous mouse-aim & keybind HUD, opt-in fail-safe Win32 `SendInput` controller, and current-meta SSF build / passive-tree / `Ctrl+C` item upgrade scorer. |
 | [`omni-dashcam/`](omni-dashcam/README.md) (`--bin omni-dashcam`) | Real-world urban dashcam Vision + World Model + RL/MPC safety pipeline and HUD renderer. |
 | [`omni-arena/`](omni-arena/README.md) (`--bin omni-arena`) | 6-axis unified Vision + World Model showdown (`FoloOmniModel` & `LatentOmniModel`). |
