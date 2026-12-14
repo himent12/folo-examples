@@ -85,7 +85,7 @@ camera placements need their own evaluation.
 On a Colab L4, the joint overview reached 0.4823 validation mAP50 after 14 epochs. The separate
 ball detector reached 0.6362 validation mAP50 on ball and background patches. That patch score
 does not measure full-frame recall. At a detection threshold of 0.4 with the original tile model,
-the held-out Q4 570?600 clip gave the following results.
+the held-out Q4 570-600 clip gave the following results.
 
 | Measurement | Result |
 |---|---:|
