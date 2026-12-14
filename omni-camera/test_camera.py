@@ -4,8 +4,10 @@ import itertools
 import unittest
 from copy import deepcopy
 
+import numpy as np
 from detect import normalize
 from director import BallTrack, Director, group, points
+from render import monitor, program
 from replay import evaluate, plan
 from tiles import grid
 
@@ -101,6 +103,44 @@ class CameraTests(unittest.TestCase):
                 if prev is not None:
                     self.assertLessEqual(abs((left + r) / 2 - prev), 0.32 / 30 + 1e-6)
                 prev = (left + r) / 2
+
+    def test_edge_reversal_has_no_dead_zone(self):
+        d = Director()
+        for _ in range(60):
+            d.observe([], (0.0, 0.5), [], 1 / 6)
+            d.tick(1 / 30)
+        d.observe([], (1.0, 0.5), [], 1 / 6)
+        self.assertGreater(d.tick(1 / 30)[0], 0.0)
+
+    def test_tiled_ball_has_independent_floor(self):
+        data = sequence()
+        data["meta"]["spotter"] = "ball"
+        data["meta"]["roi"] = [0.1, 0.3, 0.9, 0.7]
+        ball = {"name": "ball", "score": 0.77, "x1": 1.04, "x2": 1.06, "y1": 0.4, "y2": 0.6, "tile": True}
+        noise = dict(ball, tile=False, x1=0.5, x2=0.6, score=0.99)
+        data["samples"][0]["detections"].extend([ball, noise])
+        p = plan(data, 0.8)[0]["ball"]
+        self.assertAlmostEqual(p[0], 0.94)
+        self.assertAlmostEqual(p[1], 0.5)
+
+    def test_forecast_score_uses_next_sample(self):
+        data = sequence()
+        data["samples"][5] = sample(0.2)
+        data["samples"][5]["anticipated_detections"] = sample(0.8)["detections"]
+        rows = plan(data)
+        self.assertNotEqual(rows[25]["crop"], plan(data, forecast=False)[25]["crop"])
+        score = evaluate(data, rows, 0.4, {"30": [[1554, 539, 2, 2, 0]]})["next_sample"]
+        self.assertEqual(score["pairs"], 1)
+        self.assertLess(score["predicted_mae"], score["copy_mae"])
+
+    def test_monitor_does_not_draw_over_program(self):
+        frame = np.full((180, 320, 3), 114, dtype=np.uint8)
+        row = plan(sequence())[0]
+        output = program(frame, row["crop"])
+        screen = monitor(frame, output, row, 30)
+        self.assertEqual(screen.shape, (900, 1600, 3))
+        self.assertEqual(output.shape, (720, 1280, 3))
+        self.assertTrue(np.all(output == 114))
 
     def test_dropout_and_recovery(self):
         d = Director()
