@@ -6,6 +6,7 @@ from pathlib import Path
 
 import cv2
 import pyarrow.parquet as pq
+from detect import fingerprint
 
 BASE = (
     "https://huggingface.co/datasets/trackbench/teamtrack/resolve/284b3fc7318da887b4eefbeb935c23f2605c4008/"
@@ -108,8 +109,8 @@ def prepare(root):
 
 if __name__ == "__main__":
     prepare(Path("court"))
-    fetch(f"videos/{TEST}.mp4")
-    Path("truth.json").write_text(json.dumps(labels(TEST)))
+    primary = fetch(f"videos/{TEST}.mp4")
+    Path("truth.json").write_text(json.dumps({"sha256": fingerprint(primary), **labels(TEST)}))
     for k, extra in enumerate(["Q4_side_480-510", "Q4_side_570-600"], 2):
-        fetch(f"videos/{extra}.mp4")
-        Path(f"truth{k}.json").write_text(json.dumps(labels(extra)))
+        video = fetch(f"videos/{extra}.mp4")
+        Path(f"truth{k}.json").write_text(json.dumps({"sha256": fingerprint(video), **labels(extra)}))

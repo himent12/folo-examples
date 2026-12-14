@@ -9,6 +9,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from detect import check_video
 from replay import evaluate, plan, read
 
 INK = (26, 20, 14)
@@ -144,6 +145,7 @@ def encoder(dest, size, fps, video):
 
 def render(video, data, dest, threshold, review, truth):
     meta = data["meta"]
+    check_video(video, meta)
     fps = meta["fps"]
     rows = plan(data, threshold)
     report = evaluate(data, rows, threshold, truth)

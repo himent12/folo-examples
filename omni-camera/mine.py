@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 import cv2
+from detect import fingerprint
 from teamtrack import SPLITS, fetch, labels
 from tiles import TILE, grid, images, patch, spot
 
@@ -18,14 +19,16 @@ def mine(binary, model):
     for name in SPLITS["train"]:
         video = fetch(f"videos/{name}.mp4")
         truth = labels(name)
-        meta = {"roi": roi, "stride": stride, "width": 3840, "height": 2160}
+        meta = {"sha256": fingerprint(video), "roi": roi, "stride": stride, "width": 3840, "height": 2160}
         log = Path("mining.json")
         log.write_text(
-            json.dumps({"meta": meta, "samples": [{"detections": []} for _ in range(0, len(truth), stride)]})
+            json.dumps({"meta": meta, "samples": [{"detections": []} for _ in images(video, stride)]})
         )
         data = spot(video, log, model, binary)
         for frame, image in images(video, stride):
-            ball = next(b for b in truth[frame] if b[-1] == 1)
+            ball = next((b for b in truth.get(frame, []) if b[-1] == 1), None)
+            if ball is None:
+                continue
             x, y, w, h, _ = ball
             boxes = data["samples"][frame // stride]["detections"]
             selected = set()

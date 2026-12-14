@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import cv2
+from detect import check_video
 
 TILE = 480
 SIZE = 192
@@ -123,67 +124,84 @@ def grid(width, height, roi):
 def spot(video, log, model, binary="folo", device="gpu"):
     data = json.loads(Path(log).read_text())
     meta = data["meta"]
+    check_video(video, meta)
     width, height = meta["width"], meta["height"]
-    left, top, right, bottom = meta["roi"]
     size, coords = grid(width, height, meta["roi"])
-    with TemporaryDirectory() as folder:
-        count = 0
-        for _, frame in images(video, meta["stride"]):
-            if frame.shape[:2] != (height, width):
-                raise ValueError("Tile source does not match overview dimensions")
-            for x, y in coords:
-                if not cv2.imwrite(str(Path(folder) / f"{count:09}.png"), patch(frame, x, y, size)):
-                    raise OSError(folder)
-                count += 1
-        if count != len(coords) * len(data["samples"]):
-            raise ValueError("Tile source does not match overview length")
-        # Neighboring tiles are unrelated images. Never apply temporal fusion here.
-        cmd = [
-            binary,
-            "omni",
-            "detect",
-            "--model",
-            str(model),
-            "--frames",
-            folder,
-            "--device",
-            device,
-            "--predictive-fusion",
-            "off",
-            "--no-anticipate",
-            "--no-reward-done",
-            "--conf",
-            ".05",
-            "--max-det",
-            "2",
-            "--json",
-        ]
-        if device == "gpu":
-            cmd.append("--tensor-cores")
-        seen = 0
-        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=None, text=True) as child:
-            for line in child.stdout:
-                row = json.loads(line)
-                if row.get("event") != "frame":
-                    continue
-                if row["frame_index"] != seen:
-                    raise ValueError("Tile order mismatch")
-                idx, loc = divmod(seen, len(coords))
-                x, y = coords[loc]
-                for box in row["detections"]:
-                    if box["name"] != "ball":
-                        continue
-                    for key in ("x1", "x2"):
-                        box[key] = ((x + size * box[key] / SIZE) / width - left) / (right - left)
-                    for key in ("y1", "y2"):
-                        box[key] = ((y + size * box[key] / SIZE) / height - top) / (bottom - top)
-                    box["tile"] = True
-                    data["samples"][idx]["detections"].append(box)
-                seen += 1
-            if child.wait() or seen != count:
-                raise RuntimeError(f"Incomplete ball pass ({seen}/{count})")
+    stream = images(video, meta["stride"])
+    samples = data["samples"]
+    # Bound temporary PNG space on long recordings. Tile passes have no
+    # temporal state, so breaking them at sample boundaries is lossless.
+    for start in range(0, len(samples), 180):
+        batch = samples[start : start + 180]
+        with TemporaryDirectory() as folder:
+            count = 0
+            for _ in batch:
+                item = next(stream, None)
+                if item is None:
+                    raise ValueError("Tile source shorter than overview")
+                _, frame = item
+                if frame.shape[:2] != (height, width):
+                    raise ValueError("Tile source does not match overview dimensions")
+                for x, y in coords:
+                    if not cv2.imwrite(str(Path(folder) / f"{count:09}.png"), patch(frame, x, y, size)):
+                        raise OSError(folder)
+                    count += 1
+            detect_tiles(binary, model, device, folder, batch, meta, coords, size)
+    if next(stream, None) is not None:
+        raise ValueError("Tile source longer than overview")
     meta["spotter"] = str(model)
     return data
+
+
+def detect_tiles(binary, model, device, folder, samples, meta, coords, size):
+    width, height = meta["width"], meta["height"]
+    left, top, right, bottom = meta["roi"]
+    count = len(coords) * len(samples)
+    # Neighboring tiles are unrelated images. Never apply temporal fusion here.
+    cmd = [
+        binary,
+        "omni",
+        "detect",
+        "--model",
+        str(model),
+        "--frames",
+        folder,
+        "--device",
+        device,
+        "--predictive-fusion",
+        "off",
+        "--no-anticipate",
+        "--no-reward-done",
+        "--conf",
+        ".05",
+        "--max-det",
+        "2",
+        "--json",
+    ]
+    if device == "gpu":
+        cmd.append("--tensor-cores")
+    seen = 0
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=None, text=True) as child:
+        for line in child.stdout:
+            row = json.loads(line)
+            if row.get("event") != "frame":
+                continue
+            if row["frame_index"] != seen:
+                raise ValueError("Tile order mismatch")
+            idx, loc = divmod(seen, len(coords))
+            x, y = coords[loc]
+            for box in row["detections"]:
+                if box["name"] != "ball":
+                    continue
+                for key in ("x1", "x2"):
+                    box[key] = ((x + size * box[key] / SIZE) / width - left) / (right - left)
+                for key in ("y1", "y2"):
+                    box[key] = ((y + size * box[key] / SIZE) / height - top) / (bottom - top)
+                box["tile"] = True
+                samples[idx]["detections"].append(box)
+            seen += 1
+        if child.wait() or seen != count:
+            raise RuntimeError(f"Incomplete ball pass ({seen}/{count})")
 
 
 if __name__ == "__main__":

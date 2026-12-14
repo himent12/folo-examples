@@ -1,12 +1,26 @@
 """Sample a wide, constant-frame-rate game and run the FOLO temporal CLI."""
 
 import argparse
+import hashlib
 import json
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import cv2
+
+
+def fingerprint(video):
+    digest = hashlib.sha256()
+    with Path(video).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def check_video(video, meta):
+    if fingerprint(video) != meta["sha256"]:
+        raise ValueError("Recording does not match inference log")
 
 
 def extract(video, folder, roi):
@@ -35,6 +49,7 @@ def extract(video, folder, roi):
     if not frames:
         raise ValueError("No video frames")
     return {
+        "sha256": fingerprint(video),
         "width": w,
         "height": h,
         "fps": fps,
