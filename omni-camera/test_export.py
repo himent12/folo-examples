@@ -63,7 +63,7 @@ class EncoderTests(unittest.TestCase):
         with TemporaryDirectory() as temp:
             truth = Path(temp) / "truth.json"
             truth.write_text("null")
-            with self.assertRaisesRegex(ValueError, "JSON object"):
+            with self.assertRaisesRegex(TypeError, "JSON object"):
                 read(truth)
 
     def test_short_audio_keeps_every_frame(self):
