@@ -23,7 +23,7 @@ def check_video(video, meta):
         raise ValueError("Recording does not match inference log")
 
 
-def extract(video, folder, roi):
+def extract(video, folder, roi, size=(320, 96)):
     cap = cv2.VideoCapture(str(video))
     try:
         fps = cap.get(cv2.CAP_PROP_FPS)
@@ -42,7 +42,7 @@ def extract(video, folder, roi):
                     raise ValueError(f"Failed to decode frame {frames}")
                 if image.shape[:2] != (h, w):
                     raise ValueError(f"Unexpected dimensions at frame {frames}")
-                small = cv2.resize(image[y:b, x:r], (320, 96), interpolation=cv2.INTER_AREA)
+                small = cv2.resize(image[y:b, x:r], size, interpolation=cv2.INTER_AREA)
                 if not cv2.imwrite(str(folder / f"{frames:09}.png"), small):
                     raise OSError(folder)
             frames += 1
@@ -73,7 +73,7 @@ def normalize(boxes, image):
 
 def infer(args):
     with TemporaryDirectory() as temp:
-        meta = extract(args.video, Path(temp), args.roi)
+        meta = extract(args.video, Path(temp), args.roi, (640, 192) if args.wide else (320, 96))
         cmd = [
             args.folo,
             "omni",
@@ -87,7 +87,7 @@ def infer(args):
             "--conf",
             "0.05",
             "--max-det",
-            "30",
+            str(args.max_det),
             "--no-reward-done",
             "--json",
         ]
@@ -130,6 +130,8 @@ if __name__ == "__main__":
         default=[0.1, 0.3, 0.9, 1368 / 2160],
         help="Normalized left top right bottom of playable court",
     )
+    parser.add_argument("--wide", action="store_true", help="Prepare 640x192 input for the wide checkpoint")
+    parser.add_argument("--max-det", type=int, default=30)
     parser.add_argument("--no-fusion", action="store_true")
     parser.add_argument("--no-forecast", action="store_true")
     args = parser.parse_args()

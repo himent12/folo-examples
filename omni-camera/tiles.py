@@ -4,6 +4,7 @@ import argparse
 import json
 import random
 import subprocess
+from collections import deque
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -34,15 +35,28 @@ def images(video, stride):
         cap.release()
 
 
+def motion_images(video, stride):
+    """Highlight recent movement in blue, retaining the original red and green."""
+    history = deque(maxlen=2)
+    for i, frame in images(video, 1):
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        if i % stride == 0:
+            delta = cv2.absdiff(gray, history[0] if history else gray)
+            frame[:, :, 0] = cv2.addWeighted(frame[:, :, 0], 0.65, delta, 1.8, 0)
+            yield i, frame
+        history.append(gray)
+
+
 def patch(image, x, y, size):
     return cv2.resize(image[y : y + size, x : x + size], (SIZE, SIZE), interpolation=cv2.INTER_AREA)
 
 
-def prepare():
+def prepare(motion=False):
     from teamtrack import SPLITS, STRIDE, fetch, labels
 
     rng = random.Random(2026)
-    root = Path("spots")
+    root = Path("motion-spots" if motion else "spots")
+    frames = motion_images if motion else images
     root.mkdir()
     for split, names in SPLITS.items():
         pics, tags = root / "images" / split, root / "labels" / split
@@ -50,7 +64,7 @@ def prepare():
         tags.mkdir(parents=True)
         for name in names:
             truth = labels(name)
-            for i, image in images(fetch(f"videos/{name}.mp4"), STRIDE):
+            for i, image in frames(fetch(f"videos/{name}.mp4"), STRIDE):
                 if i >= 900:
                     break
                 x, y, w, h, _ = next(b for b in truth[i] if b[-1] == 1)
@@ -71,15 +85,16 @@ def prepare():
     (root / "data.yaml").write_text("train: images/train\nval: images/val\nnames: [ball]\n")
 
 
-def train(binary):
-    prepare()
+def train(binary, motion=False):
+    prepare(motion)
+    transfer = ["--transfer-from", "spotter/weights/best.folo"] if motion else []
     subprocess.run(
         [
             binary,
             "omni",
             "train",
             "--dataset",
-            "spots/data.yaml",
+            "motion-spots/data.yaml" if motion else "spots/data.yaml",
             "--mode",
             "vision-only",
             "--device",
@@ -91,15 +106,16 @@ def train(binary):
             "--batch",
             "16",
             "--epochs",
-            "12",
+            "16" if motion else "12",
             "--lr",
-            "0.0006",
+            "0.00045" if motion else "0.0006",
             "--val-every",
             "2",
             "--best-metric",
             "val-map50",
             "--output",
-            "spotter",
+            "motionfit" if motion else "spotter",
+            *transfer,
             "--json",
         ],
         check=True,
@@ -126,13 +142,15 @@ def grid(width, height, roi):
     return size, [(x, y) for y in starts(y0, y1) for x in starts(0, width)]
 
 
-def spot(video, log, model, binary="folo", device="gpu"):
+def spot(video, log, model, binary="folo", device="gpu", motion=False):
     data = json.loads(Path(log).read_text())
     meta = data["meta"]
+    if meta.get("spotter"):
+        raise ValueError("Start each tile pass from the original overview log")
     check_video(video, meta)
     width, height = meta["width"], meta["height"]
     size, coords = grid(width, height, meta["roi"])
-    stream = images(video, meta["stride"])
+    stream = (motion_images if motion else images)(video, meta["stride"])
     samples = data["samples"]
     # Bound temporary PNG space on long recordings. Tile passes have no
     # temporal state, so breaking them at sample boundaries is lossless.
@@ -155,6 +173,7 @@ def spot(video, log, model, binary="folo", device="gpu"):
     if next(stream, None) is not None:
         raise ValueError("Tile source longer than overview")
     meta["spotter"] = str(model)
+    meta["motion"] = motion
     return data
 
 
@@ -216,14 +235,19 @@ if __name__ == "__main__":
     parser.add_argument("--log", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
-    parser.add_argument("--model", default="spotter/weights/best.folo")
+    parser.add_argument("--model")
+    parser.add_argument(
+        "--motion", action="store_true", help="Use two-frame motion cues for training or inference"
+    )
     args = parser.parse_args()
     if args.video is None:
-        train(args.folo)
+        train(args.folo, args.motion)
     else:
+        if args.model is None:
+            args.model = "motionfit/weights/best.folo" if args.motion else "spotter/weights/best.folo"
         if not args.log or not args.output:
             parser.error("--video requires --log and --output")
         if args.output.resolve() in (args.video.resolve(), args.log.resolve(), Path(args.model).resolve()):
             parser.error("Choose an output path separate from the inputs")
-        result = spot(args.video, args.log, args.model, args.folo, args.device)
+        result = spot(args.video, args.log, args.model, args.folo, args.device, args.motion)
         args.output.write_text(json.dumps(result))

@@ -61,7 +61,7 @@ def box(x, y, w, h, cls):
     }
 
 
-def episode(name, dest):
+def episode(name, dest, size=SIZE):
     truth = labels(name)
     cap = cv2.VideoCapture(fetch(f"videos/{name}.mp4"))
     frames = dest / "frames"
@@ -77,7 +77,7 @@ def episode(name, dest):
             ok, image = cap.retrieve()
             if not ok or image.shape[:2] != (2160, 3840):
                 raise ValueError(f"Unexpected frame at {name} {i}")
-            resized = cv2.resize(image[top:bottom, left:right], SIZE, interpolation=cv2.INTER_AREA)
+            resized = cv2.resize(image[top:bottom, left:right], size, interpolation=cv2.INTER_AREA)
             if not cv2.imwrite(str(frames / f"{len(result):06}.png"), resized):
                 raise OSError(frames)
             result.append([b for r in truth[i] if (b := box(*r)) is not None])
@@ -88,10 +88,10 @@ def episode(name, dest):
     return result
 
 
-def prepare(root):
+def prepare(root, size=SIZE):
     root.mkdir()
     for split, names in SPLITS.items():
-        episodes = {name: episode(name, root / split / name) for name in names}
+        episodes = {name: episode(name, root / split / name, size) for name in names}
         (root / f"{split}_boxes.json").write_text(
             json.dumps({"classes": ["player", "ball"], "episodes": episodes})
         )
@@ -100,7 +100,7 @@ def prepare(root):
         "storage": "frames",
         "codec": "png",
         "fps": 30000 / 1001 / STRIDE,
-        "resolution": SIZE,
+        "resolution": size,
         "action_space": {"kind": "discrete", "names": ["fixed"]},
         "splits": {"train": ["train"], "val": ["val"], "test": []},
     }

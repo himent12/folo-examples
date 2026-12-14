@@ -7,13 +7,18 @@ from math import sqrt
 from statistics import mean
 
 from director import BallTrack, Director, group, points
+from forecast import diagnostics
 
 
 def plan(data, threshold=0.4, forecast=True):
     meta, samples = data["meta"], data["samples"]
     stride, fps = meta["stride"], meta["fps"]
     director = Director(meta["width"] / meta["height"])
-    track = BallTrack() if meta.get("spotter") else None
+    track = (
+        BallTrack(bool(meta.get("consensus")), meta["width"] / meta["height"])
+        if meta.get("spotter")
+        else None
+    )
     rows = []
     for i in range(meta["frames"]):
         if i % stride == 0:
@@ -94,12 +99,15 @@ def stats(rows, meta, truth=None):
     return report
 
 
+def check_truth(meta, truth):
+    if not re.fullmatch("[a-f0-9]{64}", str(meta.get("sha256"))) or truth.get("sha256") != meta["sha256"]:
+        raise ValueError("Truth labels do not match inference log")
+
+
 def evaluate(data, rows, threshold, truth=None):
     meta = data["meta"]
-    if truth is not None and (
-        not re.fullmatch("[a-f0-9]{64}", str(meta.get("sha256"))) or truth.get("sha256") != meta["sha256"]
-    ):
-        raise ValueError("Truth labels do not match inference log")
+    if truth is not None:
+        check_truth(meta, truth)
     report = stats(rows, meta, truth)
     result = {
         "directed": report,
@@ -113,22 +121,13 @@ def evaluate(data, rows, threshold, truth=None):
         result["fixed"] = stats(fixed, meta, truth)
         result["without_lookahead"] = stats(plan(data, threshold, False), meta, truth)
         stride = meta["stride"]
-        future_errors, copy_errors = [], []
-        for i in range(0, len(rows) - stride, stride):
-            now = rows[i]
-            boxes = truth.get(str(i + stride), [])
-            if not boxes or min(len(now["forecast"]), len(now["players"])) < 3:
-                continue
-            pts = [
-                ((x + a / 2) / meta["width"], (y + b / 2) / meta["height"])
-                for x, y, a, b, cls in boxes
-                if cls == 0
-            ]
-            if not pts:
-                continue
-            target = group(pts)[0]
-            future_errors.append(abs(group(now["forecast"])[0] - target))
-            copy_errors.append(abs(group(now["players"])[0] - target))
+        result["forecast"] = diagnostics(rows, meta, truth)
+        forecast = result["forecast"]
+        result["next_sample"] = {
+            "pairs": forecast["paired_frames"],
+            "predicted_mae": forecast["methods"]["omni"]["group_mae"],
+            "copy_mae": forecast["methods"]["copy"]["group_mae"],
+        }
         # Count direct ball sightings only on inference frames. The tolerance is
         # one percent of the source width in Euclidean source-pixel distance.
         n = predicted = hits = 0
@@ -143,11 +142,6 @@ def evaluate(data, rows, threshold, truth=None):
                         (dx - x) ** 2 + (dy - y) ** 2 <= (0.01 * meta["width"]) ** 2 for x, y in positions
                     )
         result["ball_localization"] = {"labeled_samples": n, "predicted": predicted, "hits": hits}
-        result["next_sample"] = {
-            "pairs": len(future_errors),
-            "predicted_mae": mean(future_errors) if future_errors else None,
-            "copy_mae": mean(copy_errors) if copy_errors else None,
-        }
     return result
 
 
