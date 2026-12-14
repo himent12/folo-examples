@@ -21,8 +21,10 @@ def overlap(a, b):
 class BallTrack:
     """Rank candidates by recent motion and discount recurring stationary distractors."""
 
-    def __init__(self):
-        self.history = deque(maxlen=18)
+    def __init__(self, consensus=False, aspect=16 / 9):
+        self.consensus = consensus
+        self.aspect = aspect
+        self.history = deque(maxlen=60 if consensus else 18)
         self.last = None
         self.gap = 0
 
@@ -30,23 +32,34 @@ class BallTrack:
         ranked = []
         snapshot = []
         for score, x, y in candidates:
-            if score < 0.45:
+            if score < (0.2 if self.consensus else 0.45):
                 continue
-            snapshot.append((x, y))
-            repeats = sum(any(hypot(px - x, py - y) < 0.006 for px, py in past) for past in self.history)
-            distance = hypot(x - self.last[0], y - self.last[1]) if self.last else 1.0
-            continuity = max(0.0, 1 - distance / (0.09 + 0.04 * self.gap))
-            rank = score + 0.13 * continuity - min(0.45, 0.055 * max(0, repeats - 2))
+            if not self.consensus or score > 0.33:
+                snapshot.append((x, y))
+            if self.consensus:
+                # Require strong evidence to start, but retain a weaker candidate
+                # near the last accepted position through a pass or occlusion.
+                repeats = sum(
+                    any(abs(x - u) < 0.005 and abs(y - v) < 0.008 for u, v in past) for past in self.history
+                )
+                distance = hypot(x - self.last[0], (y - self.last[1]) / self.aspect) if self.last else 1.0
+                continuity = max(0.0, 1 - distance / (0.1 + 0.04 * self.gap))
+                rank = score + 0.45 * continuity - min(0.65, 0.08 * max(0, repeats - 3))
+            else:
+                repeats = sum(any(hypot(px - x, py - y) < 0.006 for px, py in past) for past in self.history)
+                distance = hypot(x - self.last[0], y - self.last[1]) if self.last else 1.0
+                continuity = max(0.0, 1 - distance / (0.09 + 0.04 * self.gap))
+                rank = score + 0.13 * continuity - min(0.45, 0.055 * max(0, repeats - 2))
             ranked.append((rank, x, y))
         self.history.append(snapshot)
         if ranked:
             rank, x, y = max(ranked)
-            if rank >= 0.66:
+            if rank >= (0.75 if self.consensus else 0.66):
                 self.last = (x, y)
                 self.gap = 0
                 return self.last
         self.gap += 1
-        if self.gap >= 3:
+        if self.gap >= (5 if self.consensus else 3):
             self.last = None
         return None
 

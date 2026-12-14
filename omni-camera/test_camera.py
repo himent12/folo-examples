@@ -12,12 +12,12 @@ from replay import evaluate, plan
 from tiles import grid
 
 
-def sample(x):
+def sample(x, index=0):
     boxes = [
         {"name": "player", "x1": x + dx, "x2": x + dx + 0.02, "y1": 0.45, "y2": 0.55, "score": 0.9}
         for dx in (-0.04, 0.0, 0.04)
     ]
-    return {"detections": boxes, "anticipated_detections": boxes}
+    return {"frame_index": index, "detections": boxes, "anticipated_detections": boxes}
 
 
 def sequence():
@@ -31,7 +31,7 @@ def sequence():
             "frames": 60,
             "roi": [0, 0, 1, 1],
         },
-        "samples": [sample(0.2)] * 6 + [sample(0.8)] * 6,
+        "samples": [sample(0.2 if i < 6 else 0.8, i) for i in range(12)],
     }
 
 
@@ -96,7 +96,7 @@ class CameraTests(unittest.TestCase):
     def test_no_future_frame_leakage(self):
         data = sequence()
         changed = deepcopy(data)
-        changed["samples"][6:] = [sample(0.1)] * 6
+        changed["samples"][6:] = [sample(0.1, i) for i in range(6, 12)]
         before = plan(data)
         self.assertEqual(before[:30], plan(changed)[:30])
         self.assertGreater(before[-1]["crop"][0], before[29]["crop"][0])
@@ -136,7 +136,7 @@ class CameraTests(unittest.TestCase):
 
     def test_forecast_score_uses_next_sample(self):
         data = sequence()
-        data["samples"][5] = sample(0.2)
+        data["samples"][5] = sample(0.2, 5)
         data["samples"][5]["anticipated_detections"] = sample(0.8)["detections"]
         rows = plan(data)
         self.assertNotEqual(rows[25]["crop"], plan(data, forecast=False)[25]["crop"])

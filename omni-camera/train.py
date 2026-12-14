@@ -1,4 +1,4 @@
-"""Two joint training stages for the fixed TeamTrack camera."""
+"""Joint training stages for the fixed TeamTrack camera."""
 
 import argparse
 import json
@@ -6,7 +6,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from teamtrack import SIZE, SPLITS
+from teamtrack import SIZE, SPLITS, prepare
 
 
 def context_data(source, dest):
@@ -25,7 +25,7 @@ def context_data(source, dest):
         (dest / f"{split}_boxes.json").write_text(json.dumps(labels))
 
 
-def train(binary, dataset, output, epochs, lr, options):
+def train(binary, dataset, output, epochs, lr, options, batch=8):
     cmd = [
         binary,
         "omni",
@@ -41,7 +41,7 @@ def train(binary, dataset, output, epochs, lr, options):
         "--epochs",
         str(epochs),
         "--batch",
-        "8",
+        str(batch),
         "--context",
         "3",
         "--best-metric",
@@ -60,10 +60,15 @@ def train(binary, dataset, output, epochs, lr, options):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--folo", default="folo")
-    parser.add_argument("--stage", choices=["boxes", "context", "both"], default="both")
+    parser.add_argument("--stage", choices=["boxes", "context", "both", "wide"], default="both")
     args = parser.parse_args()
     if args.stage in ("boxes", "both"):
         train(args.folo, "court", "dual", 14, 0.0006, ["--subcell-weight", "1"])
+    if args.stage == "wide":
+        prepare(Path("wide"), size=(640, 192))
+        train(
+            args.folo, "wide", "widefit", 10, 0.0003, ["--transfer-from", "dual/weights/best.folo"], batch=4
+        )
     if args.stage in ("context", "both"):
         context_data(Path("court"), Path("context"))
         train(args.folo, "context", "focus", 10, 0.0003, ["--transfer-from", "dual/weights/best.folo"])
